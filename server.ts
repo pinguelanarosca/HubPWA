@@ -42,6 +42,7 @@ import {
   parseDirectSpawnCommand,
   normalizeLaunchUrl,
   shouldUseWaylandCloneBridge,
+  resolveServerPort,
 } from './src/utils/launchConfig.js';
 
 const execFileAsync = promisify(execFile);
@@ -227,7 +228,7 @@ function findStoredState(
 }
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = resolveServerPort(process.argv, process.env);
 const GITHUB_REPO = 'pinguelanarosca/HubPWA';
 const DEFAULT_BRANCH = 'main';
 
@@ -1763,7 +1764,7 @@ app.post('/api/launch-pwa', async (req, res) => {
     const useBridge =
       isWaylandClone ||
       (!canUsePythonX11 && !desktopEnv.DISPLAY && Boolean(desktopEnv.WAYLAND_DISPLAY));
-    const localPort = req.socket?.localPort || Number(process.env.PORT) || 3000;
+    const localPort = req.socket?.localPort || PORT;
     const bridgeOrigin = useBridge ? `http://127.0.0.1:${localPort}` : undefined;
 
     const effectiveAppId =
@@ -2376,7 +2377,7 @@ app.post('/api/updater/apply', async (_req, res) => {
 
     // Seamlessly spawn detached background server process on the same PORT and exit old process
     setTimeout(() => {
-      const currentPort = String(process.env.PORT || '3000');
+      const currentPort = String(PORT);
 
       try {
         const child = spawn('npm', ['run', 'dev'], {

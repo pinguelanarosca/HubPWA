@@ -127,9 +127,10 @@ if command -v pm2 &> /dev/null; then
 fi
 
 # 2. Finalizar processos Node/Portas em uso
-echo -e "${YELLOW}• Finalizando processos em execução (portas 3000, 3001 e server.ts)...${NC}"
+echo -e "${YELLOW}• Finalizando processos em execução (portas 3030, 3000, 3001 e server.ts)...${NC}"
 pkill -f "server.ts" 2>/dev/null
 pkill -f "tsx server.ts" 2>/dev/null
+fuser -k 3030/tcp 2>/dev/null
 fuser -k 3000/tcp 2>/dev/null
 fuser -k 3001/tcp 2>/dev/null
 

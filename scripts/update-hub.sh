@@ -68,10 +68,10 @@ npm install --legacy-peer-deps --quiet
 if command -v systemctl &>/dev/null && systemctl --user is-active --quiet chrome-pwa-hub.service 2>/dev/null; then
     echo "🔄 Reiniciando serviço background systemd..."
     systemctl --user restart chrome-pwa-hub.service
-    echo "✅ Chrome PWA Hub atualizado e reiniciado em http://localhost:3000!"
+    echo "✅ Chrome PWA Hub atualizado e reiniciado em http://localhost:3030!"
 else
     echo "✅ Atualização concluída com sucesso!"
     echo "🚀 Para iniciar o Chrome PWA Hub agora, execute:"
     echo "   npm run dev"
-    echo "   ou acesse http://localhost:3000 se o Autostart estiver ativo."
+    echo "   ou acesse http://localhost:3030 se o Autostart estiver ativo."
 fi

@@ -21,7 +21,7 @@ cat <<EOF > "$AUTOSTART_DIR/chrome-pwa-hub-autostart.desktop"
 Type=Application
 Name=Chrome PWA Hub (Autostart)
 Comment=Inicia automaticamente o servidor do Chrome PWA Hub ao ligar o Ubuntu
-Exec=bash -c "cd '$PROJECT_DIR' && export PORT=3000 && (npx tsx server.ts || node server.ts || npm run dev) > '$HOME/.local/share/chrome-pwa-hub-server.log' 2>&1"
+Exec=bash -c "cd '$PROJECT_DIR' && export PORT=3030 && (npx tsx server.ts || node server.ts || npm run dev) > '$HOME/.local/share/chrome-pwa-hub-server.log' 2>&1"
 Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true
@@ -43,7 +43,7 @@ WorkingDirectory=$PROJECT_DIR
 ExecStart=/usr/bin/env npm run dev
 Restart=always
 RestartSec=5
-Environment=PORT=3000
+Environment=PORT=3030
 
 [Install]
 WantedBy=default.target
@@ -63,7 +63,7 @@ cat <<EOF > "$APPS_DIR/chrome-pwa-hub.desktop"
 Type=Application
 Name=Chrome PWA Hub
 Comment=Gerenciador Desktop de PWAs do Google Chrome
-Exec=bash -c "cd '$PROJECT_DIR' && (npx tsx server.ts || npm run dev) & sleep 2 text && google-chrome --app=http://localhost:3000"
+Exec=bash -c "cd '$PROJECT_DIR' && (npx tsx server.ts || npm run dev) & sleep 2 && google-chrome --app=http://localhost:3030"
 Icon=google-chrome
 Terminal=false
 Categories=Utility;Development;
@@ -72,4 +72,4 @@ EOF
 chmod +x "$APPS_DIR/chrome-pwa-hub.desktop"
 
 echo "🎉 Pronto! O Chrome PWA Hub foi configurado para iniciar automaticamente toda vez que você reiniciar ou ligar o Ubuntu."
-echo "🌐 URL: http://localhost:3000"
+echo "🌐 URL: http://localhost:3030"

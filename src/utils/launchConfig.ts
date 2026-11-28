@@ -1,5 +1,31 @@
 export const PWA_WINDOW_WIDTH = 539;
 export const PWA_WINDOW_HEIGHT = 993;
+export const DEFAULT_HUB_PORT = 3030;
+
+export function resolveServerPort(
+  argv: string[] = process.argv,
+  env: Record<string, string | undefined> = process.env
+): number {
+  const portFlagIdx = argv.indexOf('--port');
+  if (portFlagIdx !== -1 && argv[portFlagIdx + 1]) {
+    const cliPort = Number(argv[portFlagIdx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) {
+      return cliPort;
+    }
+  }
+  const inlinePortArg = argv.find((arg) => /^--port=\d+$/i.test(arg));
+  if (inlinePortArg) {
+    const cliPort = Number(inlinePortArg.split('=')[1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) {
+      return cliPort;
+    }
+  }
+  const envPort = Number(env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+    return envPort;
+  }
+  return DEFAULT_HUB_PORT;
+}
 
 /**
  * The Chrome process in an existing Wayland session can ignore --window-size

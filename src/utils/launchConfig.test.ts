@@ -17,6 +17,8 @@ import {
   tryAcquirePwaLaunchSlot,
   PWA_SAME_ITEM_COOLDOWN_MS,
   shouldUseWaylandCloneBridge,
+  DEFAULT_HUB_PORT,
+  resolveServerPort,
 } from './launchConfig';
 
 test('default PWA launch dimensions match 539x993 reference size', () => {
@@ -261,3 +263,11 @@ test('buildLinuxLaunchCandidates replaces stale --app-id with --app=url when pro
   );
 });
 
+test('resolveServerPort defaults to 3030 while honoring --port CLI flag and PORT env var', () => {
+  assert.equal(DEFAULT_HUB_PORT, 3030);
+  assert.equal(resolveServerPort(['node', 'server.ts'], {}), 3030);
+  assert.equal(resolveServerPort(['node', 'server.ts'], { PORT: '3030' }), 3030);
+  assert.equal(resolveServerPort(['node', 'server.ts'], { PORT: '4000' }), 4000);
+  assert.equal(resolveServerPort(['node', 'server.ts', '--port', '3000'], {}), 3000);
+  assert.equal(resolveServerPort(['node', 'server.ts', '--port=3000'], { PORT: '3030' }), 3000);
+});

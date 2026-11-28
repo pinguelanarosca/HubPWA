@@ -141,7 +141,7 @@ export const AutostartModal: React.FC<AutostartModalProps> = ({ isOpen, onClose 
                 </span>
                 <span className="text-[11px] opacity-90 block">
                   {isEnabled
-                    ? 'O servidor no localhost:3000 iniciará automaticamente no boot do sistema.'
+                    ? 'O servidor no localhost:3030 iniciará automaticamente no boot do sistema.'
                     : 'O localhost para quando você reinicia o PC até que seja ativado.'}
                 </span>
               </div>
@@ -189,7 +189,7 @@ export const AutostartModal: React.FC<AutostartModalProps> = ({ isOpen, onClose 
                 Cria e registra o serviço de usuário no systemd em <code className="text-neutral-200 font-mono">~/.config/systemd/user/chrome-pwa-hub.service</code>.
               </li>
               <li>
-                Inicia o processo Node em background na porta 3000 toda vez que o Ubuntu é iniciado.
+                Inicia o processo Node em background na porta 3030 toda vez que o Ubuntu é iniciado.
               </li>
             </ul>
           </div>
