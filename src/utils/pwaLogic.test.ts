@@ -52,6 +52,8 @@ import {
   filterNonDuplicateImportedPWAs,
   findSameProfileDuplicateGroups,
   removeSameProfileDuplicates,
+  batchSetChromeProfile,
+  resolveExistingChromeProfile,
 } from './pwaLogic';
 import { PWAItem } from '../types/pwa';
 
@@ -646,13 +648,22 @@ test('clonePWAForProfile creates independent PWA bound to target Chrome profile 
   assert.equal(isSameOrMatchingPWA(source, clone), false);
   assert.equal(isSameOrMatchingPWA(clone, clone), true);
 
-  // Build available profiles merges discovered names + item profiles + defaults sorted cleanly
-  const available = buildAvailableChromeProfiles([source, clone], [
+  // When real Chrome profiles are discovered, ONLY existing Chrome profiles are returned (never fabricating Profile 1..8)
+  const availableFromChrome = buildAvailableChromeProfiles([source, clone], [
+    { directory: 'Default', displayName: 'Pessoal' },
     { directory: 'Profile 2', displayName: 'Trabalho' },
   ]);
-  assert.equal(available[0].directory, 'Default');
-  const p2 = available.find((p) => p.directory === 'Profile 2');
-  assert.equal(p2?.displayName, 'Trabalho');
+  assert.deepEqual(availableFromChrome, [
+    { directory: 'Default', displayName: 'Pessoal' },
+    { directory: 'Profile 2', displayName: 'Trabalho' },
+  ]);
+
+  // When no local Chrome discovery exists, fall back strictly to profiles already in items (no hardcoded Profile 1..8)
+  const fallbackAvailable = buildAvailableChromeProfiles([source, clone], []);
+  assert.deepEqual(fallbackAvailable, [
+    { directory: 'Profile 1', displayName: undefined },
+    { directory: 'Profile 5', displayName: undefined },
+  ]);
 });
 
 test('bulk actions add/remove stars, update status, and set/clear daily COM/RB/BON flags cleanly on targeted IDs only', () => {
@@ -1462,7 +1473,83 @@ test('removeSameProfileDuplicates deduplicates unassigned copies and respects ta
   assert.equal(full.items.length, 2);
 });
 
+test('batchSetChromeProfile assigns normalized profile or clears profile on targeted PWAs and sanitizes conflicting launchers', () => {
+  const items: PWAItem[] = [
+    {
+      id: 'a1',
+      name: 'App 1',
+      url: 'https://13e.com',
+      category: 'Comunicação',
+      notes: '',
+      profileDirectory: 'Default',
+      appId: 'old_app_1',
+      rawFileName: 'chrome-old_app_1-Default.desktop',
+      desktopPath: '/home/user/.local/share/applications/chrome-old_app_1-Default.desktop',
+      execLine: '/opt/google/chrome/google-chrome --profile-directory="Default" --app-id=old_app_1',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-10-01',
+    },
+    {
+      id: 'a2',
+      name: 'App 2',
+      url: 'https://35m.com',
+      category: 'Geral',
+      notes: '',
+      profileDirectory: 'Profile 2',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-10-02',
+    },
+    {
+      id: 'a3',
+      name: 'App 3 Untouched',
+      url: 'https://keep.test',
+      category: 'Geral',
+      notes: '',
+      profileDirectory: 'Default',
+      appId: 'keep_id',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-10-03',
+    },
+  ];
 
+  // Assign "5" (normalizes to "Profile 5") on a1 and a2 only
+  const assigned = batchSetChromeProfile(items, new Set(['a1', 'a2']), '5');
+  assert.equal(assigned[0].profileDirectory, 'Profile 5');
+  assert.equal(assigned[0].appId, undefined);
+  assert.equal(assigned[0].rawFileName, undefined);
+  assert.equal(assigned[0].desktopPath, undefined);
+  assert.equal(
+    assigned[0].execLine,
+    '/opt/google/chrome/google-chrome --profile-directory="Profile 5" --app="https://13e.com"'
+  );
+  assert.equal(assigned[1].profileDirectory, 'Profile 5');
+  // Non-target item must stay untouched
+  assert.equal(assigned[2], items[2]);
+  assert.equal(assigned[2].profileDirectory, 'Default');
+  assert.equal(assigned[2].appId, 'keep_id');
 
+  // Clear Chrome profile on a1 and a2
+  const cleared = batchSetChromeProfile(assigned, new Set(['a1', 'a2']), null);
+  assert.equal(cleared[0].profileDirectory, undefined);
+  assert.equal(cleared[0].execLine, undefined);
+  assert.equal(cleared[1].profileDirectory, undefined);
+  assert.equal(cleared[2].profileDirectory, 'Default');
 
+  // Strict allowedProfiles validation: reject non-existent Chrome profiles, allow canonical existing ones
+  const chromeProfiles = [
+    { directory: 'Default', displayName: 'Pessoal' },
+    { directory: 'Profile 5', displayName: 'Marlene' },
+  ];
+  assert.equal(resolveExistingChromeProfile('Profile 9', chromeProfiles), undefined);
+  assert.equal(resolveExistingChromeProfile('5', chromeProfiles), 'Profile 5');
+  assert.equal(resolveExistingChromeProfile(null, chromeProfiles), null);
 
+  const rejected = batchSetChromeProfile(items, new Set(['a1']), 'Profile 9', chromeProfiles);
+  assert.equal(rejected, items);
+
+  const accepted = batchSetChromeProfile(items, new Set(['a1']), '5', chromeProfiles);
+  assert.equal(accepted[0].profileDirectory, 'Profile 5');
+});

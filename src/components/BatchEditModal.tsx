@@ -1,7 +1,11 @@
-import React, { useState, useMemo } from 'react';
-import { X, Layers, Star, StarOff, Tag, FileText, FolderInput } from 'lucide-react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { X, Layers, Star, StarOff, Tag, FileText, FolderInput, User } from 'lucide-react';
 import { PWAFolder } from '../types/pwa';
 import { flattenFoldersHierarchy } from '../utils/folderLogic';
+import {
+  ChromeProfileOption,
+  formatChromeProfileDisplay,
+} from '../utils/pwaLogic';
 import { StarRating } from './StarRating';
 
 interface BatchEditModalProps {
@@ -10,9 +14,11 @@ interface BatchEditModalProps {
   selectedCount: number;
   existingGroups: string[];
   folders?: PWAFolder[];
+  availableProfiles?: ChromeProfileOption[];
   onApply: (changes: {
     group?: string;
     folderId?: string | null;
+    profileDirectory?: string | null;
     rating?: number;
     notes?: string;
     notesMode?: 'append' | 'replace';
@@ -25,27 +31,46 @@ export const BatchEditModal: React.FC<BatchEditModalProps> = ({
   selectedCount,
   existingGroups,
   folders = [],
+  availableProfiles = [],
   onApply,
 }) => {
   const [changeFolder, setChangeFolder] = useState(false);
   const [folderId, setFolderId] = useState('');
   const [changeGroup, setChangeGroup] = useState(false);
   const [group, setGroup] = useState('');
+  const [changeProfile, setChangeProfile] = useState(false);
+  const [profileInput, setProfileInput] = useState('');
+  const [clearProfile, setClearProfile] = useState(false);
   const [changeRating, setChangeRating] = useState(false);
   const [rating, setRating] = useState(0);
   const [changeNotes, setChangeNotes] = useState(false);
   const [notes, setNotes] = useState('');
   const [notesMode, setNotesMode] = useState<'append' | 'replace'>('append');
 
+  useEffect(() => {
+    if (!isOpen) return;
+    setChangeProfile(false);
+    setClearProfile(false);
+    setProfileInput(availableProfiles[0]?.directory || '');
+  }, [isOpen, availableProfiles]);
+
   const flatFolders = useMemo(() => flattenFoldersHierarchy(folders), [folders]);
+  const profileChoices = availableProfiles;
 
   if (!isOpen) return null;
 
+  const isProfileValid = !changeProfile || clearProfile || Boolean(profileInput.trim());
+  const hasAnyChange = changeFolder || changeGroup || changeProfile || changeRating || changeNotes;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!hasAnyChange || !isProfileValid) return;
     onApply({
       ...(changeFolder ? { folderId: folderId || null } : {}),
       ...(changeGroup ? { group: group.trim() || 'Geral' } : {}),
+      ...(changeProfile
+        ? { profileDirectory: clearProfile ? null : profileInput.trim() }
+        : {}),
       ...(changeRating ? { rating } : {}),
       ...(changeNotes ? { notes: notes.trim(), notesMode } : {}),
     });
@@ -55,13 +80,13 @@ export const BatchEditModal: React.FC<BatchEditModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
       <div
-        className="w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150"
+        className="w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-xl shadow-2xl overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150 max-h-[92vh]"
         role="dialog"
         aria-modal="true"
         aria-labelledby="batch-edit-title"
       >
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-neutral-800 flex items-center justify-between">
+        <div className="px-5 py-3.5 border-b border-neutral-800 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-emerald-400" />
             <h2 id="batch-edit-title" className="text-sm font-semibold text-white">
@@ -78,10 +103,83 @@ export const BatchEditModal: React.FC<BatchEditModalProps> = ({
         </div>
 
         {/* Form Body */}
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-5 space-y-3.5 overflow-y-auto">
           <p className="text-xs text-neutral-400">
             Marque as opções que deseja alterar para todas as <strong>{selectedCount}</strong> PWAs selecionadas.
           </p>
+
+          {/* Chrome Profile */}
+          <div className="p-3 rounded-lg bg-neutral-950/60 border border-neutral-800/80 space-y-2">
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="batch-edit-profile-checkbox"
+                checked={changeProfile}
+                onChange={(e) => setChangeProfile(e.target.checked)}
+                className="w-4 h-4 rounded bg-neutral-900 border-neutral-700 text-sky-500 focus:ring-sky-500"
+              />
+              <span className="text-xs font-medium text-neutral-200 flex items-center gap-1.5">
+                <User className="w-3.5 h-3.5 text-sky-400" />
+                Definir Perfil do Chrome
+              </span>
+            </label>
+            {changeProfile && (
+              <div className="pt-1 space-y-2">
+                <div className="flex flex-wrap gap-1 max-h-36 overflow-y-auto">
+                  {profileChoices.map((prof) => {
+                    const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
+                    const isSelected =
+                      !clearProfile &&
+                      profileInput.trim().toLowerCase() === prof.directory.toLowerCase();
+                    return (
+                      <button
+                        key={prof.directory}
+                        type="button"
+                        data-testid={`batch-edit-profile-preset-${prof.directory}`}
+                        onClick={() => {
+                          setClearProfile(false);
+                          setProfileInput(prof.directory);
+                        }}
+                        title={
+                          prof.displayName
+                            ? `${prof.directory} — ${prof.displayName}`
+                            : prof.directory
+                        }
+                        className={`px-2 py-1 rounded text-[11px] font-mono transition-colors cursor-pointer border ${
+                          isSelected
+                            ? 'bg-sky-900/70 border-sky-500 text-sky-100 font-semibold'
+                            : 'bg-neutral-900 hover:bg-neutral-800 border-neutral-800 text-neutral-300'
+                        }`}
+                      >
+                        {disp?.badgeText || prof.directory}
+                        {prof.displayName ? ` (${prof.displayName})` : ''}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    data-testid="batch-edit-profile-clear"
+                    onClick={() => {
+                      setClearProfile(true);
+                      setProfileInput('');
+                    }}
+                    className={`px-2 py-1 rounded text-[11px] transition-colors cursor-pointer border ${
+                      clearProfile
+                        ? 'bg-rose-950/80 border-rose-500 text-rose-200 font-semibold'
+                        : 'bg-neutral-900 hover:bg-neutral-800 border-neutral-800 text-neutral-400 hover:text-rose-300'
+                    }`}
+                  >
+                    Sem perfil
+                  </button>
+                </div>
+                {profileChoices.length === 0 && (
+                  <p className="text-[11px] text-neutral-500 italic">
+                    Nenhum perfil encontrado no Chrome. Apenas remoção disponível.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Folder */}
           <div className="p-3 rounded-lg bg-neutral-950/60 border border-neutral-800/80 space-y-2">
@@ -244,7 +342,8 @@ export const BatchEditModal: React.FC<BatchEditModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={!changeFolder && !changeGroup && !changeRating && !changeNotes}
+              data-testid="batch-edit-submit-btn"
+              disabled={!hasAnyChange || !isProfileValid}
               className="px-4 py-1.5 rounded-lg text-xs font-semibold text-neutral-950 bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 disabled:cursor-not-allowed transition-colors shadow-xs cursor-pointer"
             >
               Aplicar a {selectedCount} PWAs

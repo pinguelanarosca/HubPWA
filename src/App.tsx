@@ -30,14 +30,18 @@ import {
   batchSetStatus,
   batchSetDailyFlag,
   batchClearFlags,
+  batchSetChromeProfile,
   ChromeProfileOption,
   clonePWAForProfile,
   ensureUniquePWAIds,
   CardSelectModifiers,
   computeCardSelection,
   getVisuallyOrderedPWAIds,
+  buildAvailableChromeProfiles,
   buildChromeProfileFilterOptions,
+  formatChromeProfileDisplay,
   resolveConsolidatedScannedProfile,
+  resolveExistingChromeProfile,
   sanitizeLauncherMetadataForProfile,
   filterNonDuplicateImportedPWAs,
   findSameProfileDuplicateGroups,
@@ -745,9 +749,20 @@ export default function App() {
   const handleRescanLocalPWAs = useCallback(async () => {
     const execId = beginExecutionTask('Buscando PWAs locais...');
     try {
-      const res = await fetch('/api/pwas/scan');
-      if (res.ok) {
-        const data = await res.json();
+      const [scanRes, profilesRes] = await Promise.all([
+        fetch('/api/pwas/scan'),
+        fetch('/api/chrome-profiles').catch(() => null),
+      ]);
+      if (profilesRes && profilesRes.ok) {
+        try {
+          const profData = await profilesRes.json();
+          if (profData?.profiles && Array.isArray(profData.profiles)) {
+            setDiscoveredChromeProfiles(profData.profiles);
+          }
+        } catch {}
+      }
+      if (scanRes.ok) {
+        const data = await scanRes.json();
         if (data.items && Array.isArray(data.items) && data.items.length > 0) {
           mergeScannedPWAs(data.items);
         }
@@ -1122,6 +1137,11 @@ export default function App() {
     if (!timeWindow.enabled) return 0;
     return cleanItems.filter((it) => matchesAccessTimeWindow(it, timeWindow, todayStr)).length;
   }, [cleanItems, timeWindow, todayStr]);
+
+  const availableChromeProfiles = useMemo(
+    () => buildAvailableChromeProfiles(cleanItems, discoveredChromeProfiles),
+    [cleanItems, discoveredChromeProfiles]
+  );
 
   const chromeProfileSummary = useMemo(
     () => buildChromeProfileFilterOptions(cleanItems, discoveredChromeProfiles),
@@ -1790,9 +1810,25 @@ export default function App() {
       keepFolderAndGroup: boolean;
     }
   ) => {
+    const resolvedProfile = resolveExistingChromeProfile(
+      options.profileDirectory,
+      availableChromeProfiles
+    );
+    if (typeof resolvedProfile !== 'string') {
+      setNoticeTone('warning');
+      setNoticeMessage(
+        `Perfil "${options.profileDirectory}" não existe no Chrome. Selecione um perfil disponível.`
+      );
+      return;
+    }
+
     setItems((prev) => {
       const existingIds = new Set(prev.map((it) => it.id));
-      const cloned = clonePWAForProfile(source, { ...options, existingIds });
+      const cloned = clonePWAForProfile(source, {
+        ...options,
+        profileDirectory: resolvedProfile,
+        existingIds,
+      });
       const idx = prev.findIndex((it) => it.id === source.id);
       const nextList = ensureUniquePWAIds(
         idx >= 0
@@ -1809,7 +1845,7 @@ export default function App() {
       }).catch(() => {});
       return nextList;
     });
-  }, []);
+  }, [availableChromeProfiles]);
 
   // Card selection handlers (supports plain card click, Ctrl/Cmd toggle, and Shift range)
   const handleCardSelect = useCallback(
@@ -2010,11 +2046,28 @@ export default function App() {
   const handleApplyBatchEdit = useCallback((changes: {
     group?: string;
     folderId?: string | null;
+    profileDirectory?: string | null;
     rating?: number;
     notes?: string;
     notesMode?: 'append' | 'replace';
   }) => {
     if (selectedIds.size === 0) return;
+
+    let resolvedProfileForBatch: string | null | undefined = changes.profileDirectory;
+    if (changes.profileDirectory !== undefined && changes.profileDirectory !== null) {
+      const resolved = resolveExistingChromeProfile(
+        changes.profileDirectory,
+        availableChromeProfiles
+      );
+      if (resolved === undefined) {
+        setNoticeTone('warning');
+        setNoticeMessage(
+          `Perfil "${changes.profileDirectory}" não existe no Chrome. Selecione um perfil disponível.`
+        );
+        return;
+      }
+      resolvedProfileForBatch = resolved;
+    }
 
     setItems((prev) => {
       const updatedList: PWAItem[] = [];
@@ -2032,7 +2085,7 @@ export default function App() {
 
         const grp = changes.group ? changes.group.trim() : (it.group || it.category || 'Geral');
 
-        const updated: PWAItem = {
+        let updated: PWAItem = {
           ...it,
           group: grp,
           category: grp,
@@ -2041,9 +2094,17 @@ export default function App() {
           ...(typeof changes.notes === 'string' ? { notes: newNotes } : {}),
         };
 
+        if (resolvedProfileForBatch !== undefined) {
+          updated = sanitizeLauncherMetadataForProfile(updated, resolvedProfileForBatch || undefined).item;
+        }
+
         updatedList.push(updated);
         return updated;
       });
+
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      } catch {}
 
       if (updatedList.length > 0) {
         fetch('/api/pwas/state', {
@@ -2056,8 +2117,90 @@ export default function App() {
       return next;
     });
 
+    if (resolvedProfileForBatch !== undefined) {
+      const targetProfile = resolvedProfileForBatch;
+      const matchedOption = targetProfile
+        ? availableChromeProfiles.find((p) => p.directory.toLowerCase() === targetProfile.toLowerCase())
+        : undefined;
+      const disp = targetProfile
+        ? formatChromeProfileDisplay({ profileDirectory: targetProfile })
+        : null;
+      const label = targetProfile
+        ? `${disp?.badgeText || targetProfile}${matchedOption?.displayName ? ` (${matchedOption.displayName})` : ''}`
+        : null;
+      setNoticeTone('success');
+      setBlockedLaunchFallback(null);
+      setNoticeMessage(
+        label
+          ? `Edição em lote aplicada: perfil "${label}" em ${selectedIds.size} PWA${selectedIds.size === 1 ? '' : 's'}.`
+          : `Edição em lote aplicada: perfil removido de ${selectedIds.size} PWA${selectedIds.size === 1 ? '' : 's'}.`
+      );
+    } else {
+      setNoticeTone('success');
+      setBlockedLaunchFallback(null);
+      setNoticeMessage(`Edição em lote aplicada em ${selectedIds.size} PWA${selectedIds.size === 1 ? '' : 's'}.`);
+    }
+
     setSelectedIds(new Set());
-  }, [selectedIds]);
+  }, [selectedIds, availableChromeProfiles]);
+
+  // Batch set Chrome profile for selected PWAs or scoped visible PWAs
+  const handleBatchSetProfile = useCallback((nextProfileDir: string | null) => {
+    const targetIds = getBulkTargetIds();
+    if (targetIds.size === 0) return;
+
+    const resolvedTarget =
+      nextProfileDir === null
+        ? null
+        : resolveExistingChromeProfile(nextProfileDir, availableChromeProfiles);
+
+    if (resolvedTarget === undefined) {
+      setNoticeTone('warning');
+      setNoticeMessage(
+        `Perfil "${nextProfileDir}" não existe no Chrome. Selecione um perfil disponível.`
+      );
+      return;
+    }
+
+    setItems((prev) => {
+      const next = batchSetChromeProfile(
+        prev,
+        targetIds,
+        resolvedTarget,
+        availableChromeProfiles
+      );
+      const changed = next.filter((it) => targetIds.has(it.id));
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      } catch {}
+      if (changed.length > 0) {
+        fetch('/api/pwas/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: changed }),
+        }).catch(() => {});
+      }
+      return next;
+    });
+
+    const matchedOption = resolvedTarget
+      ? availableChromeProfiles.find((p) => p.directory.toLowerCase() === resolvedTarget.toLowerCase())
+      : undefined;
+    const disp = resolvedTarget
+      ? formatChromeProfileDisplay({ profileDirectory: resolvedTarget })
+      : null;
+    const label = resolvedTarget
+      ? `${disp?.badgeText || resolvedTarget}${matchedOption?.displayName ? ` (${matchedOption.displayName})` : ''}`
+      : null;
+    setNoticeTone('success');
+    setBlockedLaunchFallback(null);
+    setNoticeMessage(
+      label
+        ? `Perfil do Chrome alterado para "${label}" em ${targetIds.size} PWA${targetIds.size === 1 ? '' : 's'}.`
+        : `Perfil do Chrome removido de ${targetIds.size} PWA${targetIds.size === 1 ? '' : 's'}.`
+    );
+    setSelectedIds(new Set());
+  }, [getBulkTargetIds, availableChromeProfiles]);
 
   // Batch reassign group for selected PWAs
   const handleBatchAssignGroup = useCallback((targetGroupName: string) => {
@@ -2551,6 +2694,8 @@ export default function App() {
               onDeselectAll={handleDeselectAll}
               onBulkSetRating={handleBatchSetRating}
               onBulkSetStatus={(mode) => handleBatchSetStatus(mode)}
+              onBulkSetProfile={handleBatchSetProfile}
+              availableProfiles={availableChromeProfiles}
               onBulkSetDailyFlag={handleBatchSetDailyFlag}
               onBulkClearFlags={() => handleBatchClearFlags({ clearDaily: true, clearMoneyDate: false })}
               onBulkRefreshIcons={handleBatchRefreshIcons}
@@ -2816,11 +2961,13 @@ export default function App() {
         onBatchAssignGroup={handleBatchAssignGroup}
         onBatchAssignFolder={(folderId) => handleMovePWAsToFolder(Array.from(selectedIds), folderId)}
         onCreateAndAssignFolder={handleCreateAndAssignFolder}
+        onBatchSetProfile={handleBatchSetProfile}
         onBatchExtractUrls={handleBatchExtractUrls}
         onBatchEdit={() => setIsBatchEditOpen(true)}
         onBatchDelete={handleBatchDelete}
         existingGroups={groups}
         folders={folders}
+        availableProfiles={availableChromeProfiles}
       />
 
       {/* Batch Edit Modal */}
@@ -2830,6 +2977,7 @@ export default function App() {
         selectedCount={selectedIds.size}
         existingGroups={groups}
         folders={folders}
+        availableProfiles={availableChromeProfiles}
         onApply={handleApplyBatchEdit}
       />
 
@@ -2844,6 +2992,7 @@ export default function App() {
         editingItem={editingItem}
         existingGroups={groups}
         folders={folders}
+        availableProfiles={availableChromeProfiles}
         defaultFolderId={
           density === 'folders'
             ? currentExplorerFolderId

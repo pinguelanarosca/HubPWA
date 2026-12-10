@@ -1578,10 +1578,11 @@ export function clonePWAForProfile(
 }
 
 /**
- * Builds a deduplicated, naturally sorted list of Chrome profile choices from:
- * - Local OS discovered Chrome profiles
- * - Profiles already detected in the user's PWAs
- * - Standard Chrome profile slots (Default, Profile 1..8)
+ * Builds a deduplicated, naturally sorted list of existing Chrome profile choices:
+ * - When local Chrome profiles are discovered from the OS (`discovered`), ONLY those real profiles are returned
+ *   so non-existent profiles are never fabricated or created.
+ * - Otherwise (e.g. cloud preview / offline unit tests without local Chrome), falls back to profiles
+ *   already referenced in `items`, or `Default` if none exist yet.
  */
 export function buildAvailableChromeProfiles(
   items: PWAItem[],
@@ -1601,18 +1602,18 @@ export function buildAvailableChromeProfiles(
     }
   };
 
-  for (const prof of discovered) {
-    if (prof?.directory) upsert(prof.directory, prof.displayName);
-  }
-
-  for (const item of items) {
-    const dir = extractChromeProfileDirectory(item);
-    if (dir) upsert(dir);
-  }
-
-  const defaults = ['Default', 'Profile 1', 'Profile 2', 'Profile 3', 'Profile 4', 'Profile 5', 'Profile 6', 'Profile 7', 'Profile 8'];
-  for (const def of defaults) {
-    upsert(def);
+  if (Array.isArray(discovered) && discovered.length > 0) {
+    for (const prof of discovered) {
+      if (prof?.directory) upsert(prof.directory, prof.displayName);
+    }
+  } else {
+    for (const item of items) {
+      const dir = extractChromeProfileDirectory(item);
+      if (dir) upsert(dir);
+    }
+    if (map.size === 0) {
+      upsert('Default');
+    }
   }
 
   return Array.from(map.values()).sort((a, b) => {
@@ -1628,6 +1629,29 @@ export function buildAvailableChromeProfiles(
 
     return a.directory.localeCompare(b.directory, 'pt-BR', { sensitivity: 'base' });
   });
+}
+
+/**
+ * Resolves `targetProfile` strictly against `availableProfiles` (existing Chrome profiles):
+ * - Returns `null` when clearing the profile (`null` or empty string).
+ * - Returns the canonical Chrome profile `directory` if `targetProfile` matches an existing Chrome profile.
+ * - Returns `undefined` if `targetProfile` does not exist in `availableProfiles` (refuses to invent profiles).
+ */
+export function resolveExistingChromeProfile(
+  targetProfile: string | null | undefined,
+  availableProfiles: ChromeProfileOption[]
+): string | null | undefined {
+  if (targetProfile === null || targetProfile === undefined) return null;
+  const trimmed = String(targetProfile).trim();
+  if (!trimmed) return null;
+
+  const normalized = normalizeChromeProfileInput(trimmed);
+  if (!normalized) return undefined;
+
+  const matched = availableProfiles.find(
+    (p) => p.directory.toLowerCase() === normalized.toLowerCase()
+  );
+  return matched ? matched.directory : undefined;
 }
 
 export interface ChromeProfileFilterOption {
@@ -1980,6 +2004,40 @@ export function sanitizeLauncherMetadataForProfile(
         : {}),
     },
   };
+}
+
+/**
+ * Bulk assigns or clears the Chrome profile directory across `targetIds`,
+ * sanitizing conflicting `.desktop` launcher metadata so launches target the new profile.
+ * When `allowedProfiles` is supplied, only existing Chrome profiles in that list are accepted.
+ */
+export function batchSetChromeProfile(
+  items: PWAItem[],
+  targetIds: Set<string>,
+  nextProfileDir: string | null | undefined,
+  allowedProfiles?: ChromeProfileOption[]
+): PWAItem[] {
+  if (!Array.isArray(items) || !targetIds || targetIds.size === 0) {
+    return items;
+  }
+
+  let normalizedTarget: string | undefined;
+  if (typeof nextProfileDir === 'string' && nextProfileDir.trim()) {
+    if (Array.isArray(allowedProfiles) && allowedProfiles.length > 0) {
+      const resolved = resolveExistingChromeProfile(nextProfileDir, allowedProfiles);
+      if (typeof resolved !== 'string') {
+        return items;
+      }
+      normalizedTarget = resolved;
+    } else {
+      normalizedTarget = normalizeChromeProfileInput(nextProfileDir);
+    }
+  }
+
+  return items.map((it) => {
+    if (!targetIds.has(it.id)) return it;
+    return sanitizeLauncherMetadataForProfile(it, normalizedTarget).item;
+  });
 }
 
 /**

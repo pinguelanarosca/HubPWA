@@ -19,9 +19,14 @@ import {
   Image as ImageIcon,
   Check,
   Eraser,
+  User,
 } from 'lucide-react';
 import { DailyFlagKey, DailyFlagState, PWAFolder } from '../types/pwa';
 import { flattenFoldersHierarchy } from '../utils/folderLogic';
+import {
+  ChromeProfileOption,
+  formatChromeProfileDisplay,
+} from '../utils/pwaLogic';
 import { DAILY_FLAG_META, MoneySymbolIcon } from './PWAFlagsControl';
 
 interface BatchActionsBarProps {
@@ -40,12 +45,14 @@ interface BatchActionsBarProps {
   onBatchAssignGroup?: (groupName: string) => void;
   onBatchAssignFolder?: (folderId: string | null) => void;
   onCreateAndAssignFolder?: (folderName: string) => void;
+  onBatchSetProfile?: (profileDirectory: string | null) => void;
   onBatchExtractUrls?: () => void;
   existingGroups?: string[];
   folders?: PWAFolder[];
+  availableProfiles?: ChromeProfileOption[];
 }
 
-type OpenMenu = 'stars' | 'status' | 'flags' | 'folder' | 'group' | null;
+type OpenMenu = 'stars' | 'status' | 'flags' | 'folder' | 'group' | 'profile' | null;
 
 export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
   selectedCount,
@@ -63,9 +70,11 @@ export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
   onBatchAssignGroup,
   onBatchAssignFolder,
   onCreateAndAssignFolder,
+  onBatchSetProfile,
   onBatchExtractUrls,
   existingGroups = [],
   folders = [],
+  availableProfiles = [],
 }) => {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [customGroupName, setCustomGroupName] = useState('');
@@ -75,6 +84,7 @@ export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
 
   const barRef = useRef<HTMLElement>(null);
   const flatFolders = useMemo(() => flattenFoldersHierarchy(folders), [folders]);
+  const profileChoices = availableProfiles;
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -128,6 +138,11 @@ export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
     setCustomFolderName('');
     setOpenMenu(null);
     setIsCreatingFolder(false);
+  };
+
+  const handleSelectProfile = (profileDir: string | null) => {
+    onBatchSetProfile?.(profileDir);
+    setOpenMenu(null);
   };
 
   return (
@@ -546,6 +561,73 @@ export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
             </div>
           )}
         </div>
+
+        {/* Perfil do Chrome */}
+        {onBatchSetProfile && (
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => toggleMenu('profile')}
+              data-testid="batch-profile-btn"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1e2028] hover:bg-[#282a36] text-neutral-200 hover:text-white font-medium transition-colors cursor-pointer whitespace-nowrap border border-[#2c2e3d]"
+              title="Alterar o perfil do Chrome das PWAs selecionadas"
+            >
+              <User className="w-3.5 h-3.5 text-sky-400" />
+              <span>Perfil</span>
+              <ChevronUp className={`w-3 h-3 text-neutral-400 transition-transform ${openMenu === 'profile' ? 'rotate-180' : ''}`} />
+            </button>
+
+            {openMenu === 'profile' && (
+              <div
+                data-testid="batch-profile-menu"
+                className="absolute bottom-full mb-2.5 left-1/2 -translate-x-1/2 sm:left-0 sm:translate-x-0 z-50 w-64 bg-[#14151a] border border-[#2c2e3d] rounded-xl shadow-2xl shadow-black py-2 text-xs text-neutral-200 animate-in fade-in zoom-in-95 duration-100"
+              >
+                <div className="px-3 py-1 border-b border-[#242633] text-[10px] uppercase font-bold text-neutral-400 tracking-wider">
+                  Alterar Perfil do Chrome:
+                </div>
+
+                <div className="max-h-48 overflow-y-auto py-1">
+                  {profileChoices.length === 0 ? (
+                    <p className="px-3 py-1.5 text-[11px] text-neutral-500 italic">
+                      Nenhum perfil encontrado no Chrome
+                    </p>
+                  ) : (
+                    profileChoices.map((prof) => {
+                      const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
+                      return (
+                        <button
+                          key={prof.directory}
+                          type="button"
+                          onClick={() => handleSelectProfile(prof.directory)}
+                          data-testid={`batch-profile-option-${prof.directory}`}
+                          title={prof.displayName ? `${prof.directory} — ${prof.displayName}` : prof.directory}
+                          className="w-full text-left px-3 py-1.5 hover:bg-[#1f212a] hover:text-white flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span className="truncate">
+                            {disp?.badgeText || prof.directory}
+                            {prof.displayName ? ` (${prof.displayName})` : ''}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="border-t border-[#242633] pt-1 px-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectProfile(null)}
+                    data-testid="batch-profile-clear"
+                    className="w-full text-left px-2 py-1.5 text-[11px] text-rose-400 hover:bg-rose-500/10 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Remover perfil</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Atualizar Ícones em Massa */}
         {onBatchRefreshIcons && (

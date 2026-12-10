@@ -1767,9 +1767,18 @@ app.post('/api/launch-pwa', async (req, res) => {
     const localPort = req.socket?.localPort || PORT;
     const bridgeOrigin = useBridge ? `http://127.0.0.1:${localPort}` : undefined;
 
+    const requestedProfile =
+      profileDirectory ||
+      extractChromeProfileDirectory({
+        execLine: desktopExecLine || execLine,
+        rawFileName,
+        desktopPath,
+      });
+    const effectiveProfileDirectory = resolveInstalledChromeProfileDirectory(requestedProfile);
+
     const effectiveAppId =
       appId &&
-      (!effectiveUrl || isChromeAppIdVerifiedForProfile(appId, profileDirectory))
+      (!effectiveUrl || isChromeAppIdVerifiedForProfile(appId, effectiveProfileDirectory))
         ? appId
         : undefined;
 
@@ -1780,7 +1789,7 @@ app.post('/api/launch-pwa', async (req, res) => {
       desktopPathExists,
       rawFileName,
       appId: effectiveAppId,
-      profileDirectory,
+      profileDirectory: effectiveProfileDirectory,
       url: effectiveUrl,
       bridgeOrigin,
       windowTitle: resolvedTitle || undefined,
@@ -1906,61 +1915,122 @@ app.post('/api/autostart/disable', (_req, res) => {
   }
 });
 
-// GET /api/chrome-profiles - Discover Chrome/Chromium profile directories and display names on Linux/Ubuntu
-app.get('/api/chrome-profiles', (_req, res) => {
-  try {
-    const discovered = new Map<string, { directory: string; displayName?: string }>();
-    if (process.platform === 'linux') {
-      const homeDir = process.env.HOME || os.homedir();
-      const configRoots = [
-        path.join(homeDir, '.config/google-chrome'),
-        path.join(homeDir, '.config/google-chrome-beta'),
-        path.join(homeDir, '.config/chromium'),
-      ];
+function getDiscoveredChromeProfiles(): { directory: string; displayName?: string }[] {
+  const discovered = new Map<string, { directory: string; displayName?: string }>();
+  if (process.platform !== 'linux') return [];
 
-      for (const root of configRoots) {
-        if (!fs.existsSync(root)) continue;
-        const localStatePath = path.join(root, 'Local State');
-        if (fs.existsSync(localStatePath)) {
-          try {
-            const stateJson = JSON.parse(fs.readFileSync(localStatePath, 'utf-8'));
-            const infoCache = stateJson?.profile?.info_cache;
-            if (infoCache && typeof infoCache === 'object') {
-              for (const [dirName, meta] of Object.entries(infoCache)) {
-                const m = meta as { name?: string; gaia_name?: string; user_name?: string } | null;
-                const label = m?.name || m?.gaia_name || m?.user_name || '';
-                if (dirName && !discovered.has(dirName)) {
-                  discovered.set(dirName, {
-                    directory: dirName,
-                    displayName: label ? String(label).trim() : undefined,
-                  });
-                }
-              }
+  const homeDir = process.env.HOME || os.homedir();
+  const configRoots = [
+    path.join(homeDir, '.config/google-chrome'),
+    path.join(homeDir, '.config/google-chrome-beta'),
+    path.join(homeDir, '.config/chromium'),
+  ];
+
+  const isValidProfileFolder = (root: string, dirName: string): boolean => {
+    if (!dirName || /^(?:System Profile|Guest Profile|Snapshots|Avatars)$/i.test(dirName)) {
+      return false;
+    }
+    const fullDir = path.join(root, dirName);
+    if (!fs.existsSync(fullDir)) return false;
+    return (
+      fs.existsSync(path.join(fullDir, 'Preferences')) ||
+      fs.existsSync(path.join(fullDir, 'History')) ||
+      fs.existsSync(path.join(fullDir, 'Secure Preferences'))
+    );
+  };
+
+  for (const root of configRoots) {
+    if (!fs.existsSync(root)) continue;
+    const localStatePath = path.join(root, 'Local State');
+    if (fs.existsSync(localStatePath)) {
+      try {
+        const stateJson = JSON.parse(fs.readFileSync(localStatePath, 'utf-8'));
+        const infoCache = stateJson?.profile?.info_cache;
+        if (infoCache && typeof infoCache === 'object') {
+          for (const [dirName, meta] of Object.entries(infoCache)) {
+            if (!dirName || /^(?:System Profile|Guest Profile)$/i.test(dirName)) continue;
+            if (!fs.existsSync(path.join(root, dirName))) continue;
+            const m = meta as { name?: string; gaia_name?: string; user_name?: string } | null;
+            const label = m?.name || m?.gaia_name || m?.user_name || '';
+            const key = dirName.toLowerCase();
+            if (!discovered.has(key)) {
+              discovered.set(key, {
+                directory: dirName,
+                displayName: label ? String(label).trim() : undefined,
+              });
             }
-          } catch {
-            // ignore malformed Local State
           }
         }
-
-        try {
-          const entries = fs.readdirSync(root, { withFileTypes: true });
-          for (const entry of entries) {
-            if (!entry.isDirectory()) continue;
-            if (entry.name === 'Default' || /^Profile\s+\d+$/i.test(entry.name)) {
-              if (!discovered.has(entry.name)) {
-                discovered.set(entry.name, { directory: entry.name });
-              }
-            }
-          }
-        } catch {
-          // ignore unreadable dir
-        }
+      } catch {
+        // ignore malformed Local State
       }
     }
 
+    try {
+      const entries = fs.readdirSync(root, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if ((entry.name === 'Default' || /^Profile\s+\d+$/i.test(entry.name)) && isValidProfileFolder(root, entry.name)) {
+          const key = entry.name.toLowerCase();
+          if (!discovered.has(key)) {
+            discovered.set(key, { directory: entry.name });
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable dir
+    }
+  }
+
+  return Array.from(discovered.values()).sort((a, b) => {
+    const aDef = a.directory.toLowerCase() === 'default';
+    const bDef = b.directory.toLowerCase() === 'default';
+    if (aDef !== bDef) return aDef ? -1 : 1;
+
+    const aNum = a.directory.match(/^profile\s+(\d+)$/i);
+    const bNum = b.directory.match(/^profile\s+(\d+)$/i);
+    if (aNum && bNum) return Number(aNum[1]) - Number(bNum[1]);
+    if (aNum) return -1;
+    if (bNum) return 1;
+
+    return a.directory.localeCompare(b.directory, 'pt-BR', { sensitivity: 'base' });
+  });
+}
+
+/**
+ * Resolves a requested Chrome profile directory strictly against profiles actually installed on disk
+ * so `--profile-directory` never forces Chrome to create a brand new empty profile.
+ */
+function resolveInstalledChromeProfileDirectory(requestedProfile?: string | null): string | undefined {
+  const clean = (requestedProfile || '').trim();
+  const installed = getDiscoveredChromeProfiles();
+  if (installed.length === 0) {
+    return clean || undefined;
+  }
+
+  if (clean) {
+    const lower = clean.toLowerCase();
+    const numMatch = clean.match(/^(?:profile|perfil)?[_\s-]*(\d+)$/i);
+    const normalizedLower = /^padr[aã]o$|^default$/i.test(clean)
+      ? 'default'
+      : numMatch
+      ? `profile ${numMatch[1]}`
+      : lower;
+
+    const matched = installed.find((p) => p.directory.toLowerCase() === normalizedLower);
+    if (matched) return matched.directory;
+  }
+
+  const defaultProfile = installed.find((p) => p.directory.toLowerCase() === 'default');
+  return defaultProfile ? defaultProfile.directory : installed[0].directory;
+}
+
+// GET /api/chrome-profiles - Discover Chrome/Chromium profile directories and display names on Linux/Ubuntu
+app.get('/api/chrome-profiles', (_req, res) => {
+  try {
     return res.json({
       success: true,
-      profiles: Array.from(discovered.values()),
+      profiles: getDiscoveredChromeProfiles(),
     });
   } catch (err) {
     return res.json({ success: false, profiles: [], error: (err as Error).message });

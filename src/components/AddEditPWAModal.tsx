@@ -3,7 +3,14 @@ import { X, Globe, RotateCw, Upload } from 'lucide-react';
 import { PWAFolder, PWAItem } from '../types/pwa';
 import { PWAIcon } from './PWAIcon';
 import { StarRating } from './StarRating';
-import { appendCacheBuster, getCleanDomain, isDeprecatedGenericIconUrl, resolveFaviconAtInsertion } from '../utils/pwaLogic';
+import {
+  ChromeProfileOption,
+  appendCacheBuster,
+  formatChromeProfileDisplay,
+  getCleanDomain,
+  isDeprecatedGenericIconUrl,
+  resolveFaviconAtInsertion,
+} from '../utils/pwaLogic';
 import { flattenFoldersHierarchy } from '../utils/folderLogic';
 
 interface AddEditPWAModalProps {
@@ -14,6 +21,7 @@ interface AddEditPWAModalProps {
   existingGroups?: string[];
   existingCategories?: string[];
   folders?: PWAFolder[];
+  availableProfiles?: ChromeProfileOption[];
   defaultFolderId?: string | null;
 }
 
@@ -25,6 +33,7 @@ export const AddEditPWAModal: React.FC<AddEditPWAModalProps> = ({
   existingGroups,
   existingCategories = [],
   folders = [],
+  availableProfiles = [],
   defaultFolderId = null,
 }) => {
   const groupsList = existingGroups || existingCategories;
@@ -328,37 +337,62 @@ export const AddEditPWAModal: React.FC<AddEditPWAModalProps> = ({
             />
           </div>
 
-          {/* Chrome Profile Directory (Optional) */}
+          {/* Chrome Profile Directory (Optional, existing Chrome profiles only) */}
           <div>
             <div className="flex items-center justify-between gap-2 flex-wrap mb-1">
               <label htmlFor="pwa-profile" className="block text-xs font-medium text-neutral-300">
                 Perfil do Chrome (Opcional)
               </label>
-              <div className="flex gap-1 flex-wrap">
-                {['Default', 'Profile 1', 'Profile 2', 'Profile 3', 'Profile 4', 'Profile 5'].map((prof) => (
-                  <button
-                    key={prof}
-                    type="button"
-                    onClick={() => setProfileDirectory(prof)}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors cursor-pointer ${
-                      profileDirectory === prof
-                        ? 'bg-blue-900 border border-blue-600 text-blue-200 font-semibold'
-                        : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-400'
-                    }`}
-                  >
-                    {prof === 'Default' ? 'Default' : `P${prof.replace('Profile ', '')}`}
-                  </button>
-                ))}
-              </div>
+              {availableProfiles.length > 0 && (
+                <div className="flex gap-1 flex-wrap">
+                  {availableProfiles.map((prof) => {
+                    const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
+                    const isSelected = profileDirectory.toLowerCase() === prof.directory.toLowerCase();
+                    return (
+                      <button
+                        key={prof.directory}
+                        type="button"
+                        onClick={() => setProfileDirectory(prof.directory)}
+                        title={prof.displayName ? `${prof.directory} — ${prof.displayName}` : prof.directory}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-900 border border-blue-600 text-blue-200 font-semibold'
+                            : 'bg-neutral-800 hover:bg-neutral-700 text-neutral-400'
+                        }`}
+                      >
+                        {disp?.shortLabel || prof.directory}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-            <input
+            <select
               id="pwa-profile"
-              type="text"
+              data-testid="add-edit-profile-select"
               value={profileDirectory}
               onChange={(e) => setProfileDirectory(e.target.value)}
-              placeholder="Ex: Default, Profile 1, Profile 2"
               className="w-full bg-neutral-950 border border-neutral-800 text-neutral-300 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:border-emerald-500 font-mono"
-            />
+            >
+              <option value="">Sem perfil definido</option>
+              {availableProfiles.map((prof) => {
+                const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
+                return (
+                  <option key={prof.directory} value={prof.directory}>
+                    {disp?.badgeText || prof.directory}
+                    {prof.displayName ? ` — ${prof.displayName}` : ''}
+                  </option>
+                );
+              })}
+              {profileDirectory &&
+                !availableProfiles.some(
+                  (p) => p.directory.toLowerCase() === profileDirectory.toLowerCase()
+                ) && (
+                  <option value={profileDirectory}>
+                    {profileDirectory} (atual)
+                  </option>
+                )}
+            </select>
           </div>
 
           {/* Aliases / Apelidos para busca inteligente */}

@@ -32,7 +32,12 @@ import {
 import { AccessTimeWindowFilter, DailyFlagKey, DailyFlagState, FlagFilterKey, PWAFolder, SortOption, StatusFilter, StarFilter, ViewDensity } from '../types/pwa';
 import { getGroupTheme, GROUP_COLOR_THEMES } from '../utils/groupLogic';
 import { flattenFoldersHierarchy } from '../utils/folderLogic';
-import { ChromeProfileFilterSummary, PWAFlagBreakdown } from '../utils/pwaLogic';
+import {
+  ChromeProfileFilterSummary,
+  ChromeProfileOption,
+  PWAFlagBreakdown,
+  formatChromeProfileDisplay,
+} from '../utils/pwaLogic';
 import { buildRelativeTimeWindow } from '../utils/historyLogic';
 import { DAILY_FLAG_META, MoneySymbolIcon } from './PWAFlagsControl';
 
@@ -83,6 +88,8 @@ interface ControlToolbarProps {
   onDeselectAll?: () => void;
   onBulkSetRating?: (rating: number) => void;
   onBulkSetStatus?: (mode: 'accessed' | 'pending') => void;
+  onBulkSetProfile?: (profileDirectory: string | null) => void;
+  availableProfiles?: ChromeProfileOption[];
   onBulkSetDailyFlag?: (flag: DailyFlagKey, activeOrState: boolean | DailyFlagState | null) => void;
   onBulkClearFlags?: () => void;
   onBulkRefreshIcons?: () => void;
@@ -136,6 +143,8 @@ export const ControlToolbar: React.FC<ControlToolbarProps> = ({
   onDeselectAll,
   onBulkSetRating,
   onBulkSetStatus,
+  onBulkSetProfile,
+  availableProfiles = [],
   onBulkSetDailyFlag,
   onBulkClearFlags,
   onBulkRefreshIcons,
@@ -152,6 +161,7 @@ export const ControlToolbar: React.FC<ControlToolbarProps> = ({
   const [showSecondaryFilters, setShowSecondaryFilters] = useState(true);
 
   const flatFolders = useMemo(() => flattenFoldersHierarchy(folders), [folders]);
+  const bulkProfileChoices = availableProfiles;
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -387,7 +397,7 @@ export const ControlToolbar: React.FC<ControlToolbarProps> = ({
               {isBulkMenuOpen && (
                 <div
                   data-testid="toolbar-bulk-actions-menu"
-                  className="absolute right-0 top-full mt-2 z-50 w-80 bg-[#14151a] border border-[#2c2e3d] rounded-xl shadow-2xl shadow-black p-2.5 text-xs text-neutral-200 space-y-2.5 animate-in fade-in zoom-in-95 duration-100"
+                  className="absolute right-0 top-full mt-2 z-50 w-80 max-h-[78vh] overflow-y-auto bg-[#14151a] border border-[#2c2e3d] rounded-xl shadow-2xl shadow-black p-2.5 text-xs text-neutral-200 space-y-2.5 animate-in fade-in zoom-in-95 duration-100"
                 >
                   {/* Scope Indicator */}
                   <div className="px-2 py-1.5 rounded-lg bg-neutral-950/90 border border-neutral-800/90 text-[11px] flex items-center justify-between">
@@ -498,6 +508,61 @@ export const ControlToolbar: React.FC<ControlToolbarProps> = ({
                           <span>Pendentes</span>
                         </button>
                       </div>
+                    </div>
+                  )}
+
+                  {/* Chrome Profile Bulk Section */}
+                  {onBulkSetProfile && (
+                    <div className="pt-1.5 border-t border-[#242633] space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 px-0.5">
+                        <div className="text-[10px] uppercase font-bold text-neutral-400 tracking-wider flex items-center gap-1.5">
+                          <User className="w-3 h-3 text-sky-400" />
+                          <span>Perfil do Chrome (Existentes)</span>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="bulk-menu-profile-clear"
+                          onClick={() => {
+                            onBulkSetProfile(null);
+                            setIsBulkMenuOpen(false);
+                          }}
+                          title="Remover perfil do Chrome das PWAs alvo"
+                          className="px-2 py-0.5 rounded bg-rose-950/60 hover:bg-rose-900/70 border border-rose-800/70 text-rose-200 text-[10px] font-semibold cursor-pointer shrink-0"
+                        >
+                          Limpar
+                        </button>
+                      </div>
+                      {bulkProfileChoices.length === 0 ? (
+                        <p className="px-1 py-1 text-[11px] text-neutral-500 italic">
+                          Nenhum perfil encontrado no Chrome.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-1 max-h-36 overflow-y-auto pr-0.5">
+                          {bulkProfileChoices.map((prof) => {
+                            const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
+                            return (
+                              <button
+                                key={prof.directory}
+                                type="button"
+                                data-testid={`bulk-menu-profile-${prof.directory}`}
+                                onClick={() => {
+                                  onBulkSetProfile(prof.directory);
+                                  setIsBulkMenuOpen(false);
+                                }}
+                                title={
+                                  prof.displayName
+                                    ? `${prof.directory} — ${prof.displayName}`
+                                    : prof.directory
+                                }
+                                className="px-2 py-1 rounded-lg bg-[#1e2028] hover:bg-sky-500/20 border border-[#2c2e3d] hover:border-sky-400/70 text-sky-200 text-[11px] font-medium truncate text-left cursor-pointer transition-colors"
+                              >
+                                {disp?.badgeText || prof.directory}
+                                {prof.displayName ? ` (${prof.displayName})` : ''}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   )}
 

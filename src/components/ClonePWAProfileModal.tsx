@@ -65,12 +65,18 @@ export const ClonePWAProfileModal: React.FC<ClonePWAProfileModalProps> = ({
       availableProfiles[1] ||
       availableProfiles[0];
 
-    const initialDir = firstDifferent?.directory || 'Profile 1';
-    const initialDisplay = formatChromeProfileDisplay({ profileDirectory: initialDir });
+    const initialDir = firstDifferent?.directory || '';
+    const initialDisplay = initialDir
+      ? formatChromeProfileDisplay({ profileDirectory: initialDir })
+      : null;
     const baseName = stripProfileSuffixFromName(sourceItem.name) || sourceItem.name;
 
     setSelectedProfile(initialDir);
-    setCloneName(`${baseName} (${initialDisplay?.badgeText || initialDir})`);
+    setCloneName(
+      initialDir
+        ? `${baseName} (${initialDisplay?.badgeText || initialDir})`
+        : baseName
+    );
     setNameManuallyEdited(false);
     setKeepFolderAndGroup(true);
     setCopyNotesAndFlags(true);
@@ -106,23 +112,14 @@ export const ClonePWAProfileModal: React.FC<ClonePWAProfileModalProps> = ({
     }
   };
 
-  const handleCustomProfileChange = (val: string) => {
-    setSelectedProfile(val);
-    setError('');
-    if (!nameManuallyEdited) {
-      const norm = normalizeChromeProfileInput(val);
-      const disp = norm ? formatChromeProfileDisplay({ profileDirectory: norm }) : null;
-      const baseName = stripProfileSuffixFromName(sourceItem.name) || sourceItem.name;
-      setCloneName(disp ? `${baseName} (${disp.badgeText})` : baseName);
-    }
-  };
-
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmittingRef.current) return;
-    const norm = normalizeChromeProfileInput(selectedProfile);
-    if (!norm) {
-      setError('Selecione ou digite um perfil do navegador válido.');
+    const matched = availableProfiles.find(
+      (p) => p.directory.toLowerCase() === normalizedSelected.toLowerCase()
+    );
+    if (!matched) {
+      setError('Selecione um perfil existente no Chrome.');
       return;
     }
     if (!cloneName.trim()) {
@@ -132,7 +129,7 @@ export const ClonePWAProfileModal: React.FC<ClonePWAProfileModalProps> = ({
 
     isSubmittingRef.current = true;
     onConfirmClone(sourceItem, {
-      profileDirectory: norm,
+      profileDirectory: matched.directory,
       name: cloneName.trim(),
       copyNotesAndFlags,
       keepFolderAndGroup,
@@ -214,61 +211,52 @@ export const ClonePWAProfileModal: React.FC<ClonePWAProfileModalProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
-              {availableProfiles.map((prof) => {
-                const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
-                const isCurrentSource = sourceProfileRaw
-                  ? normalizeChromeProfileInput(sourceProfileRaw).toLowerCase() ===
-                    prof.directory.toLowerCase()
-                  : false;
-                const isSelected =
-                  normalizedSelected.toLowerCase() === prof.directory.toLowerCase();
+            {availableProfiles.length === 0 ? (
+              <p className="text-xs text-neutral-400 italic py-2">
+                Nenhum perfil encontrado no Chrome.
+              </p>
+            ) : (
+              <div className="grid grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                {availableProfiles.map((prof) => {
+                  const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
+                  const isCurrentSource = sourceProfileRaw
+                    ? normalizeChromeProfileInput(sourceProfileRaw).toLowerCase() ===
+                      prof.directory.toLowerCase()
+                    : false;
+                  const isSelected =
+                    normalizedSelected.toLowerCase() === prof.directory.toLowerCase();
 
-                return (
-                  <button
-                    key={prof.directory}
-                    type="button"
-                    data-testid={`clone-profile-option-${prof.directory.replace(/\s+/g, '_')}`}
-                    onClick={() => handleSelectProfilePreset(prof.directory)}
-                    className={`relative flex flex-col items-start px-2.5 py-2 rounded-lg border text-left transition-all cursor-pointer ${
-                      isSelected
-                        ? 'bg-sky-500/15 border-sky-400 text-white shadow-[0_0_12px_-4px_rgba(56,189,248,0.45)]'
-                        : isCurrentSource
-                        ? 'bg-neutral-950/60 border-neutral-800/80 text-neutral-400 hover:border-neutral-700 hover:text-neutral-200'
-                        : 'bg-neutral-950/90 border-neutral-800 text-neutral-300 hover:border-neutral-600 hover:text-white'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between w-full gap-1">
-                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
-                        <User className={`w-3 h-3 ${isSelected ? 'text-sky-400' : 'text-neutral-400'}`} />
-                        <span>{disp?.badgeText || prof.directory}</span>
-                      </span>
-                      {isSelected && <Check className="w-3 h-3 text-sky-400 shrink-0" />}
-                    </div>
-                    {(prof.displayName || isCurrentSource) && (
-                      <span className="text-[9px] text-neutral-400 truncate w-full mt-0.5">
-                        {isCurrentSource ? 'Perfil atual' : prof.displayName}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Manual custom profile input */}
-            <div className="mt-2.5">
-              <label htmlFor="clone-custom-profile" className="block text-[11px] text-neutral-400 mb-1">
-                Ou digite outro número / diretório de perfil do Chrome:
-              </label>
-              <input
-                id="clone-custom-profile"
-                type="text"
-                value={selectedProfile}
-                onChange={(e) => handleCustomProfileChange(e.target.value)}
-                placeholder="Ex: Profile 9, 12, Trabalho"
-                className="w-full bg-neutral-950 border border-neutral-800 text-neutral-200 text-xs rounded-lg px-3 py-1.5 focus:outline-none focus:border-sky-500 font-mono"
-              />
-            </div>
+                  return (
+                    <button
+                      key={prof.directory}
+                      type="button"
+                      data-testid={`clone-profile-option-${prof.directory.replace(/\s+/g, '_')}`}
+                      onClick={() => handleSelectProfilePreset(prof.directory)}
+                      className={`relative flex flex-col items-start px-2.5 py-2 rounded-lg border text-left transition-all cursor-pointer ${
+                        isSelected
+                          ? 'bg-sky-500/15 border-sky-400 text-white shadow-[0_0_12px_-4px_rgba(56,189,248,0.45)]'
+                          : isCurrentSource
+                          ? 'bg-neutral-950/60 border-neutral-800/80 text-neutral-400 hover:border-neutral-700 hover:text-neutral-200'
+                          : 'bg-neutral-950/90 border-neutral-800 text-neutral-300 hover:border-neutral-600 hover:text-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between w-full gap-1">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
+                          <User className={`w-3 h-3 ${isSelected ? 'text-sky-400' : 'text-neutral-400'}`} />
+                          <span>{disp?.badgeText || prof.directory}</span>
+                        </span>
+                        {isSelected && <Check className="w-3 h-3 text-sky-400 shrink-0" />}
+                      </div>
+                      {(prof.displayName || isCurrentSource) && (
+                        <span className="text-[9px] text-neutral-400 truncate w-full mt-0.5">
+                          {isCurrentSource ? 'Perfil atual' : prof.displayName}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Clone Name */}
