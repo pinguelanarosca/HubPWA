@@ -1825,8 +1825,8 @@ export function getVisuallyOrderedPWAIds(
  * Computes next PWA selection set & anchor after a card/checkbox click:
  * - Shift + click: selects contiguous range between lastSelectedId and clickedId
  *   (or merges range with currentSelected when Ctrl/Cmd is also held)
- * - Ctrl/Cmd + click (or checkbox click): toggles clickedId while keeping others
- * - Plain card click: selects solely clickedId, or deselects if it was the only selected item
+ * - Card empty-space click, checkbox click, or Ctrl/Cmd + click: toggles clickedId
+ *   while keeping all previously selected PWAs until undone
  */
 export function computeCardSelection(
   currentSelected: Set<string>,
@@ -1841,7 +1841,6 @@ export function computeCardSelection(
 
   const shiftKey = Boolean(modifiers.shiftKey);
   const ctrlOrMeta = Boolean(modifiers.ctrlKey || modifiers.metaKey);
-  const fromCheckbox = Boolean(modifiers.fromCheckbox);
 
   if (shiftKey && lastSelectedId) {
     const anchorIdx = orderedIds.indexOf(lastSelectedId);
@@ -1861,35 +1860,22 @@ export function computeCardSelection(
     }
   }
 
-  if (ctrlOrMeta || fromCheckbox) {
-    const next = new Set(currentSelected);
-    let nextAnchor = lastSelectedId;
-    if (next.has(clickedId)) {
-      next.delete(clickedId);
-      if (nextAnchor === clickedId || (nextAnchor && !next.has(nextAnchor))) {
-        const remaining = Array.from(next);
-        nextAnchor = remaining.length > 0 ? remaining[remaining.length - 1] : null;
-      }
-    } else {
-      next.add(clickedId);
-      nextAnchor = clickedId;
+  const next = new Set(currentSelected);
+  let nextAnchor = lastSelectedId;
+  if (next.has(clickedId)) {
+    next.delete(clickedId);
+    if (nextAnchor === clickedId || (nextAnchor && !next.has(nextAnchor))) {
+      const remaining = Array.from(next);
+      nextAnchor = remaining.length > 0 ? remaining[remaining.length - 1] : null;
     }
-    return {
-      selectedIds: next,
-      lastSelectedId: nextAnchor,
-    };
-  }
-
-  if (currentSelected.size === 1 && currentSelected.has(clickedId)) {
-    return {
-      selectedIds: new Set(),
-      lastSelectedId: null,
-    };
+  } else {
+    next.add(clickedId);
+    nextAnchor = clickedId;
   }
 
   return {
-    selectedIds: new Set([clickedId]),
-    lastSelectedId: clickedId,
+    selectedIds: next,
+    lastSelectedId: nextAnchor,
   };
 }
 

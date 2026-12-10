@@ -861,6 +861,20 @@ export default function App() {
     };
   }, []);
 
+  // Allow pressing Escape to undo active multi-selection when no modal/input is active
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const handleEscapeClear = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (document.querySelector('[role="dialog"]')) return;
+      setSelectionState({ ids: new Set(), lastId: null });
+    };
+    window.addEventListener('keydown', handleEscapeClear);
+    return () => window.removeEventListener('keydown', handleEscapeClear);
+  }, [selectedIds.size]);
+
   // Persist items to localStorage (debounced to keep click frame 0ms) and sync items + folders to server database
   useEffect(() => {
     if (!isHydratedRef.current) return;
