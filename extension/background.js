@@ -11,8 +11,14 @@ importScripts('src/orientationCore.js');
 
   var orientationMachine = new HubPWAOrientationCore.OrientationTabStateMachine();
   var cachedHubOrigin = null;
-  var activeSessionBinding = null; // { sessionId, windowId, tabId, profileDirectory, sessionSnapshot, pendingNav: { pwaId, index, url, requestedAt } | null }
+  var activeSessionBinding = null; // { sessionId, windowId, tabId, profileDirectory, sessionSnapshot, pendingNav: { pwaId, index, url, navToken, requestedAt } | null }
   var iconDataUrlCache = new Map();
+  var hubSseAbortController = null;
+  var hubSseSessionId = null;
+
+  function createNavToken() {
+    return 'nav_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  }
 
   function normalizeOrigin(origin) {
     if (!origin || typeof origin !== 'string') return '';
@@ -305,6 +311,149 @@ importScripts('src/orientationCore.js');
     await storageSet({ [STORAGE_SESSION_KEY]: binding });
   }
 
+  function stopHubSseStream() {
+    if (hubSseAbortController) {
+      try {
+        hubSseAbortController.abort();
+      } catch (_e) {}
+      hubSseAbortController = null;
+    }
+    hubSseSessionId = null;
+  }
+
+  async function pushAsyncSessionMetadata(tabId, sessionId) {
+    if (!sessionId) return;
+    try {
+      var wsData = await hubFetch(
+        '/api/work-sessions/' + encodeURIComponent(sessionId) + '?includeMeta=1'
+      );
+      if (!wsData || !wsData.session) return;
+
+      var session = wsData.session;
+      if (session.status !== 'active') {
+        if (activeSessionBinding && activeSessionBinding.sessionId === sessionId) {
+          activeSessionBinding = null;
+          stopHubSseStream();
+          await storageSet({ [STORAGE_SESSION_KEY]: null });
+        }
+        if (tabId) {
+          chrome.tabs.sendMessage(
+            tabId,
+            { type: 'HUBPWA_SESSION_ENDED', sessionId: sessionId },
+            function () {
+              void chrome.runtime.lastError;
+            }
+          );
+        }
+        return;
+      }
+
+      if (activeSessionBinding && activeSessionBinding.sessionId === sessionId) {
+        activeSessionBinding.sessionSnapshot = session;
+        saveBinding(activeSessionBinding).catch(function () {});
+      }
+
+      var curIcon = '';
+      if (
+        Array.isArray(session.items) &&
+        session.currentIndex >= 0 &&
+        session.currentIndex < session.items.length
+      ) {
+        var curEntry = session.items[session.currentIndex];
+        var metaItem =
+          wsData.itemsMeta && curEntry && wsData.itemsMeta[curEntry.pwaId];
+        var rawIcon = (metaItem && metaItem.icon) || (curEntry && curEntry.icon) || '';
+        if (rawIcon) {
+          curIcon = await resolveIconDataUrl(rawIcon);
+        }
+      }
+
+      if (tabId) {
+        chrome.tabs.sendMessage(
+          tabId,
+          {
+            type: 'HUBPWA_METADATA_READY',
+            session: session,
+            itemsMeta: wsData.itemsMeta || {},
+            folders: Array.isArray(wsData.folders) ? wsData.folders : [],
+            groups: Array.isArray(wsData.groups) ? wsData.groups : [],
+            profiles: Array.isArray(wsData.chromeProfiles) ? wsData.chromeProfiles : [],
+            iconDataUrl: curIcon,
+          },
+          function () {
+            void chrome.runtime.lastError;
+          }
+        );
+      }
+    } catch (_err) {}
+  }
+
+  function ensureHubSseStream(sessionId) {
+    if (!sessionId) return;
+    if (hubSseAbortController && hubSseSessionId === sessionId) return;
+    stopHubSseStream();
+
+    hubSseSessionId = sessionId;
+    var ctrl = new AbortController();
+    hubSseAbortController = ctrl;
+
+    (async function () {
+      try {
+        var origin = await resolveHubOrigin();
+        var res = await fetch(origin + '/api/events', {
+          signal: ctrl.signal,
+          headers: { Accept: 'text/event-stream' },
+        });
+        if (!res.ok || !res.body) return;
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder();
+        var buffer = '';
+        while (!ctrl.signal.aborted) {
+          var chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          var parts = buffer.split('\n\n');
+          buffer = parts.pop() || '';
+          for (var i = 0; i < parts.length; i++) {
+            var block = parts[i];
+            if (!block || block.indexOf('event:') === -1) continue;
+            var lines = block.split('\n');
+            var evName = '';
+            for (var l = 0; l < lines.length; l++) {
+              if (lines[l].indexOf('event:') === 0) {
+                evName = lines[l].slice(6).trim();
+              }
+            }
+            if (
+              evName === 'work_session_updated' ||
+              evName === 'pwa_updated' ||
+              evName === 'folders_updated' ||
+              evName === 'state_updated' ||
+              evName === 'extension_config_updated'
+            ) {
+              var binding = activeSessionBinding;
+              if (binding && binding.tabId && binding.sessionId === sessionId) {
+                chrome.tabs.sendMessage(
+                  binding.tabId,
+                  { type: 'HUBPWA_HUB_SYNC_EVENT', event: evName, sessionId: sessionId },
+                  function () {
+                    void chrome.runtime.lastError;
+                  }
+                );
+              }
+            }
+          }
+        }
+      } catch (_err) {
+      } finally {
+        if (hubSseAbortController === ctrl) {
+          hubSseAbortController = null;
+          hubSseSessionId = null;
+        }
+      }
+    })();
+  }
+
   async function navigateSessionInBoundTab(sessionId, action, index) {
     var origin = await resolveHubOrigin();
     var binding = await loadSavedBinding();
@@ -335,6 +484,7 @@ importScripts('src/orientationCore.js');
               pwaId: targetItem.pwaId,
               index: session.currentIndex,
               url: targetItem.url,
+              navToken: createNavToken(),
               requestedAt: Date.now(),
             },
     });
@@ -389,6 +539,7 @@ importScripts('src/orientationCore.js');
               pwaId: msg.pwaId,
               index: typeof msg.index === 'number' ? msg.index : 0,
               url: msg.url,
+              navToken: createNavToken(),
               requestedAt: Date.now(),
             },
     });
@@ -431,6 +582,7 @@ importScripts('src/orientationCore.js');
       body: JSON.stringify({ keepPageOpen: true }),
     });
     activeSessionBinding = null;
+    stopHubSseStream();
     await storageSet({ [STORAGE_SESSION_KEY]: null });
     // Notify active tabs so floating menu updates cleanly
     chrome.tabs.query({}, function (tabs) {
@@ -459,6 +611,7 @@ importScripts('src/orientationCore.js');
           body: JSON.stringify({
             pwaId: pending.pwaId,
             index: pending.index,
+            navToken: pending.navToken,
             ok: false,
             finalUrl: details.url,
             errorMessage: 'Página de erro do navegador',
@@ -486,6 +639,7 @@ importScripts('src/orientationCore.js');
       body: JSON.stringify({
         pwaId: pending.pwaId,
         index: pending.index,
+        navToken: pending.navToken,
         ok: true,
         finalUrl: details.url,
       }),
@@ -526,6 +680,7 @@ importScripts('src/orientationCore.js');
       body: JSON.stringify({
         pwaId: pending.pwaId,
         index: pending.index,
+        navToken: pending.navToken,
         ok: false,
         finalUrl: details.url,
         errorMessage: details.error || 'Falha ao carregar URL',
@@ -537,6 +692,7 @@ importScripts('src/orientationCore.js');
     orientationMachine.removeTab(tabId);
     if (activeSessionBinding && activeSessionBinding.tabId === tabId) {
       activeSessionBinding = null;
+      stopHubSseStream();
       storageSet({ [STORAGE_SESSION_KEY]: null });
     }
   });
@@ -569,6 +725,16 @@ importScripts('src/orientationCore.js');
 
     (async function () {
       try {
+        if (msg.type === 'HUBPWA_PING') {
+          sendResponse({
+            ok: true,
+            version: '1.0.0',
+            tabId: tabId || null,
+            windowId: sender && sender.tab ? sender.tab.windowId : null,
+          });
+          return;
+        }
+
         if (msg.type === 'HUBPWA_REGISTER_ORIGIN' && msg.origin) {
           var clean = normalizeOrigin(msg.origin);
           if (clean) {
@@ -592,6 +758,7 @@ importScripts('src/orientationCore.js');
           });
           await saveBinding(nextBinding);
           if (sessionId) {
+            ensureHubSseStream(sessionId);
             hubFetch('/api/work-sessions/' + encodeURIComponent(sessionId) + '/bind-window', {
               method: 'POST',
               body: JSON.stringify({
@@ -617,6 +784,7 @@ importScripts('src/orientationCore.js');
               pwaId: msg.pwaId,
               index: msg.index,
               url: msg.url,
+              navToken: msg.navToken || createNavToken(),
               requestedAt: Date.now(),
             };
             await saveBinding(existing);
@@ -641,44 +809,6 @@ importScripts('src/orientationCore.js');
               ? binding.sessionSnapshot
               : null;
 
-          var stateData = null;
-          var profilesData = null;
-          if (matchesBindingTab) {
-            try {
-              var settled = await Promise.all([
-                hubFetch('/api/work-sessions/' + encodeURIComponent(binding.sessionId)).catch(function () { return null; }),
-                hubFetch('/api/state').catch(function () { return null; }),
-                hubFetch('/api/chrome-profiles').catch(function () { return null; }),
-              ]);
-              var sRes = settled[0];
-              stateData = settled[1];
-              profilesData = settled[2];
-              if (sRes && sRes.session) {
-                if (sRes.session.status === 'active') {
-                  session = sRes.session;
-                  binding.sessionSnapshot = sRes.session;
-                  saveBinding(binding).catch(function () {});
-                } else {
-                  session = null;
-                }
-              }
-            } catch (_err) {}
-          }
-
-          var currentIconDataUrl = '';
-          if (session && Array.isArray(session.items) && session.currentIndex >= 0 && session.currentIndex < session.items.length) {
-            var curEntry = session.items[session.currentIndex];
-            var rawIcon = curEntry && curEntry.icon;
-            if (stateData && Array.isArray(stateData.pwas)) {
-              var matchedLive = stateData.pwas.find(function (p) { return p && curEntry && p.id === curEntry.pwaId; });
-              if (matchedLive && matchedLive.icon) rawIcon = matchedLive.icon;
-            }
-            if (rawIcon) {
-              currentIconDataUrl = await resolveIconDataUrl(rawIcon);
-            }
-          }
-
-          syncExtensionConfigWithHub().catch(function () {});
           var tabEval = tabId
             ? orientationMachine.evaluateNavigation(tabId, {
                 url: msg.url || (sender.tab && sender.tab.url) || '',
@@ -688,8 +818,14 @@ importScripts('src/orientationCore.js');
             : { state: orientationMachine.getTabState('default'), changed: false, targetBounds: null };
 
           if (tabId && tabEval.changed) {
-            await applyTabOrientationEffects(tabId, tabEval);
+            applyTabOrientationEffects(tabId, tabEval).catch(function () {});
           }
+
+          if (matchesBindingTab && binding.sessionId) {
+            pushAsyncSessionMetadata(tabId, binding.sessionId).catch(function () {});
+            ensureHubSseStream(binding.sessionId);
+          }
+          syncExtensionConfigWithHub().catch(function () {});
 
           sendResponse({
             ok: true,
@@ -697,9 +833,9 @@ importScripts('src/orientationCore.js');
             config: config,
             binding: binding,
             session: session,
-            hubState: stateData || null,
-            profiles: profilesData && Array.isArray(profilesData.profiles) ? profilesData.profiles : [],
-            iconDataUrl: currentIconDataUrl,
+            hubState: null,
+            profiles: [],
+            iconDataUrl: '',
             tabOrientation: tabEval.state,
           });
           return;

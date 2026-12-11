@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Clock,
   Edit3,
+  ExternalLink,
   Flame,
   Folder,
   FolderPlus,
@@ -54,10 +55,53 @@ import {
 import { flattenFoldersHierarchy } from '../utils/folderLogic';
 import { normalizeLaunchUrl } from '../utils/launchConfig';
 import { createDefaultExtensionConfig } from '../utils/extensionConfigLogic';
-import { getTemperatureDisplay, getWorkSessionProgress } from '../utils/workSessionLogic';
+import {
+  getTemperatureDisplay,
+  getWorkSessionProgress,
+  navigateWorkSession,
+} from '../utils/workSessionLogic';
 import { PWAIcon } from './PWAIcon';
 import { StarRating } from './StarRating';
 import { DAILY_FLAG_META, MoneySymbolIcon } from './PWAFlagsControl';
+
+export interface WorkSessionTimings {
+  sessionId: string;
+  initAt: number;
+  sessionFetchStartAt: number | null;
+  sessionFetchEndAt: number | null;
+  sessionFetchMs: number | null;
+  listRenderAt: number | null;
+  listRenderMs: number | null;
+  configFetchMs: number | null;
+  lastNavigationMs: number | null;
+  extensionMode: 'checking' | 'extension' | 'companion';
+}
+
+declare global {
+  interface Window {
+    __HUBPWA_WORK_TIMINGS__?: WorkSessionTimings;
+  }
+}
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs: number
+): Promise<{ status: number; ok: boolean; data: T | null }> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    let data: T | null = null;
+    try {
+      data = (await res.json()) as T;
+    } catch {
+      data = null;
+    }
+    return { status: res.status, ok: res.ok, data };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 interface WorkSessionPageProps {
   sessionId: string;
@@ -91,6 +135,17 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
   const [openSection, setOpenSection] = useState<EditSectionKey | null>('edit');
   const [isNavigating, setIsNavigating] = useState(false);
 
+  // Local metadata hydrated cleanly from ?includeMeta=1 so WorkSessionPage never depends on Hub /api/pwas
+  const [metaItemsMap, setMetaItemsMap] = useState<Map<string, PWAItem>>(() => new Map());
+  const [metaFolders, setMetaFolders] = useState<PWAFolder[]>([]);
+  const [metaGroups, setMetaGroups] = useState<string[]>([]);
+  const [metaProfiles, setMetaProfiles] = useState<ChromeProfileOption[]>([]);
+
+  // Companion single-window mode state when MV3 extension isn't loaded
+  const [extensionMode, setExtensionMode] = useState<'checking' | 'extension' | 'companion'>('checking');
+  const [companionBlockedUrl, setCompanionBlockedUrl] = useState<string | null>(null);
+  const [companionWindowOpen, setCompanionWindowOpen] = useState(false);
+
   // Editable form state synced with current PWA
   const [nameInput, setNameInput] = useState('');
   const [urlInput, setUrlInput] = useState('');
@@ -102,6 +157,26 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
   const [isRefreshingIcon, setIsRefreshingIcon] = useState(false);
 
   const editMenuContainerRef = useRef<HTMLDivElement>(null);
+  const companionWindowRef = useRef<Window | null>(null);
+  const sseDebounceRef = useRef<number | null>(null);
+  const timingsRef = useRef<WorkSessionTimings>({
+    sessionId,
+    initAt: performance.now(),
+    sessionFetchStartAt: null,
+    sessionFetchEndAt: null,
+    sessionFetchMs: null,
+    listRenderAt: null,
+    listRenderMs: null,
+    configFetchMs: null,
+    lastNavigationMs: null,
+    extensionMode: 'checking',
+  });
+
+  const publishTimings = useCallback((patch: Partial<WorkSessionTimings>) => {
+    const next = { ...timingsRef.current, ...patch };
+    timingsRef.current = next;
+    window.__HUBPWA_WORK_TIMINGS__ = next;
+  }, []);
 
   const sendToExtension = useCallback(
     (payload: Record<string, unknown>, timeoutMs = 80): Promise<{ ok?: boolean; handled?: boolean; error?: string } | null> => {
@@ -163,35 +238,148 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
     };
   }, [isEditMenuOpen]);
 
-  const loadSessionAndConfig = useCallback(async () => {
-    try {
-      const [wsRes, cfgRes] = await Promise.all([
-        fetch(`/api/work-sessions/${encodeURIComponent(sessionId)}`, { cache: 'no-store' }),
-        fetch('/api/extension/config', { cache: 'no-store' }),
-      ]);
-      if (wsRes.ok) {
-        const wsData = await wsRes.json();
-        if (wsData?.session) {
-          setSession(wsData.session);
-          setError(null);
+  const loadSession = useCallback(
+    async (silent = false) => {
+      const startAt = performance.now();
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+        publishTimings({
+          sessionId,
+          sessionFetchStartAt: startAt,
+        });
+      }
+      try {
+        const wsRes = await fetchJsonWithTimeout<{
+          success?: boolean;
+          session?: WorkSession;
+          itemsMeta?: Record<string, PWAItem>;
+          folders?: PWAFolder[];
+          groups?: string[];
+          chromeProfiles?: ChromeProfileOption[];
+        }>(`/api/work-sessions/${encodeURIComponent(sessionId)}?includeMeta=1`, 5000);
+
+        const endAt = performance.now();
+        if (!silent) {
+          publishTimings({
+            sessionFetchEndAt: endAt,
+            sessionFetchMs: Math.round((endAt - startAt) * 10) / 10,
+          });
         }
-      } else {
-        setError('Sessão de trabalho não encontrada.');
+
+        if (wsRes.ok && wsRes.data?.session) {
+          setSession(wsRes.data.session);
+          setError(null);
+          if (wsRes.data.itemsMeta) {
+            const nextMap = new Map<string, PWAItem>();
+            Object.values(wsRes.data.itemsMeta).forEach((item) => {
+              if (item?.id) nextMap.set(item.id, item);
+            });
+            setMetaItemsMap(nextMap);
+          }
+          if (Array.isArray(wsRes.data.folders)) setMetaFolders(wsRes.data.folders);
+          if (Array.isArray(wsRes.data.groups)) setMetaGroups(wsRes.data.groups);
+          if (Array.isArray(wsRes.data.chromeProfiles)) setMetaProfiles(wsRes.data.chromeProfiles);
+        } else if (!silent) {
+          setSession(null);
+          setError(
+            wsRes.status === 404
+              ? 'Sessão de trabalho não encontrada.'
+              : 'Erro ao carregar sessão de trabalho.'
+          );
+        }
+      } catch (err) {
+        if (!silent) {
+          const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+          setError(
+            isTimeout
+              ? 'Tempo limite excedido ao carregar a sessão de trabalho.'
+              : 'Falha ao conectar com o servidor do HubPWA.'
+          );
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
       }
-      if (cfgRes.ok) {
-        const cfgData = await cfgRes.json();
-        if (cfgData?.config) setExtConfig(cfgData.config);
+    },
+    [sessionId, publishTimings]
+  );
+
+  const loadExtConfig = useCallback(async () => {
+    const startAt = performance.now();
+    try {
+      const cfgRes = await fetchJsonWithTimeout<{ config?: ExtensionConfig }>(
+        '/api/extension/config',
+        4000
+      );
+      if (cfgRes.ok && cfgRes.data?.config) {
+        setExtConfig(cfgRes.data.config);
       }
+      publishTimings({
+        configFetchMs: Math.round((performance.now() - startAt) * 10) / 10,
+      });
     } catch {
-      setError('Falha ao conectar com o servidor do HubPWA.');
-    } finally {
-      setLoading(false);
+      // Secondary config failure never blocks WorkSessionPage
     }
-  }, [sessionId]);
+  }, [publishTimings]);
+
+  const loadSessionAndConfig = useCallback(
+    () => Promise.all([loadSession(true), loadExtConfig()]).then(() => undefined),
+    [loadSession, loadExtConfig]
+  );
 
   useEffect(() => {
-    void loadSessionAndConfig();
-  }, [loadSessionAndConfig]);
+    void loadSession(false);
+  }, [loadSession]);
+
+  useEffect(() => {
+    void loadExtConfig();
+  }, [loadExtConfig]);
+
+  // Measure first render of session listing after loading finishes
+  useEffect(() => {
+    if (!loading && session && timingsRef.current.listRenderAt === null) {
+      const now = performance.now();
+      publishTimings({
+        listRenderAt: now,
+        listRenderMs: Math.round((now - timingsRef.current.initAt) * 10) / 10,
+      });
+    }
+  }, [loading, session, publishTimings]);
+
+  // Detect MV3 extension bridge asynchronously (fallback gracefully to Companion HUD)
+  useEffect(() => {
+    let active = true;
+    const onReadyMsg = (event: MessageEvent) => {
+      if (
+        event.source === window &&
+        event.data &&
+        event.data.source === 'hubpwa-extension' &&
+        event.data.payload?.type === 'HUBPWA_EXTENSION_READY'
+      ) {
+        if (!active) return;
+        setExtensionMode('extension');
+        publishTimings({ extensionMode: 'extension' });
+      }
+    };
+    window.addEventListener('message', onReadyMsg);
+
+    void sendToExtension({ type: 'HUBPWA_PING' }, 180).then((res) => {
+      if (!active) return;
+      const detected: 'extension' | 'companion' = res?.ok ? 'extension' : 'companion';
+      setExtensionMode((prev) => {
+        const finalMode = prev === 'extension' ? 'extension' : detected;
+        publishTimings({ extensionMode: finalMode });
+        return finalMode;
+      });
+    });
+
+    return () => {
+      active = false;
+      window.removeEventListener('message', onReadyMsg);
+    };
+  }, [sendToExtension, publishTimings]);
 
   useEffect(() => {
     if (!session?.id) return;
@@ -219,17 +407,26 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
     );
   }, [session?.id, session?.profileDirectory]);
 
-  // Listen to SSE live sync updates from extension, Hub, or another window
+  // Listen to SSE live sync updates from extension, Hub, or another window (debounced)
   useEffect(() => {
     const es = new EventSource('/api/events');
-    const handleWorkSessionEvent = () => {
-      void loadSessionAndConfig();
+    const scheduleSessionSync = () => {
+      if (sseDebounceRef.current !== null) {
+        window.clearTimeout(sseDebounceRef.current);
+      }
+      sseDebounceRef.current = window.setTimeout(() => {
+        sseDebounceRef.current = null;
+        void loadSession(true);
+      }, 60);
+    };
+    const handleConfigEvent = () => {
+      void loadExtConfig();
     };
     const handleHubDataEvent = () => {
-      void onRefreshState();
-      void loadSessionAndConfig();
+      scheduleSessionSync();
     };
-    const sessionEvents = ['work_session_updated', 'extension_config_updated'];
+    const sessionEvents = ['work_session_updated'];
+    const configEvents = ['extension_config_updated'];
     const hubEvents = [
       'pwa_updated',
       'pwa_launched',
@@ -242,22 +439,44 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
       'state_updated',
       'folders_updated',
     ];
-    sessionEvents.forEach((ev) => es.addEventListener(ev, handleWorkSessionEvent));
+    sessionEvents.forEach((ev) => es.addEventListener(ev, scheduleSessionSync));
+    configEvents.forEach((ev) => es.addEventListener(ev, handleConfigEvent));
     hubEvents.forEach((ev) => es.addEventListener(ev, handleHubDataEvent));
     return () => {
-      sessionEvents.forEach((ev) => es.removeEventListener(ev, handleWorkSessionEvent));
+      if (sseDebounceRef.current !== null) {
+        window.clearTimeout(sseDebounceRef.current);
+        sseDebounceRef.current = null;
+      }
+      sessionEvents.forEach((ev) => es.removeEventListener(ev, scheduleSessionSync));
+      configEvents.forEach((ev) => es.removeEventListener(ev, handleConfigEvent));
       hubEvents.forEach((ev) => es.removeEventListener(ev, handleHubDataEvent));
       es.close();
     };
-  }, [loadSessionAndConfig, onRefreshState]);
+  }, [loadSession, loadExtConfig]);
 
   const itemsMap = useMemo(() => {
     const map = new Map<string, PWAItem>();
     items.forEach((it) => map.set(it.id, it));
+    metaItemsMap.forEach((it, key) => map.set(key, it));
     return map;
-  }, [items]);
+  }, [items, metaItemsMap]);
 
-  const flatFolders = useMemo(() => flattenFoldersHierarchy(folders), [folders]);
+  const effectiveFolders = useMemo(
+    () => (metaFolders.length > 0 ? metaFolders : folders),
+    [metaFolders, folders]
+  );
+
+  const effectiveGroups = useMemo(
+    () => (metaGroups.length > 0 ? metaGroups : existingGroups),
+    [metaGroups, existingGroups]
+  );
+
+  const effectiveProfiles = useMemo(
+    () => (metaProfiles.length > 0 ? metaProfiles : availableProfiles),
+    [metaProfiles, availableProfiles]
+  );
+
+  const flatFolders = useMemo(() => flattenFoldersHierarchy(effectiveFolders), [effectiveFolders]);
 
   const activeSessionItem = useMemo(() => {
     if (!session || session.currentIndex < 0 || session.currentIndex >= session.items.length) {
@@ -314,12 +533,60 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
     }, 2500);
   }, []);
 
+  const openCompanionTargetWindow = useCallback((targetUrl: string, sessId: string): boolean => {
+    const windowName = `hubpwa_ws_target_${sessId}`;
+    const existing = companionWindowRef.current;
+    if (existing && !existing.closed) {
+      try {
+        existing.location.href = targetUrl;
+        existing.focus();
+        setCompanionBlockedUrl(null);
+        setCompanionWindowOpen(true);
+        return true;
+      } catch {
+        // Cross-origin frame/handle inaccessible; reuse named window via window.open below
+      }
+    }
+    const win = window.open(targetUrl, windowName, 'popup=yes,width=1160,height=840');
+    if (!win || win.closed) {
+      setCompanionBlockedUrl(targetUrl);
+      setCompanionWindowOpen(false);
+      return false;
+    }
+    companionWindowRef.current = win;
+    try {
+      win.focus();
+    } catch {
+      // Ignore focus restriction
+    }
+    setCompanionBlockedUrl(null);
+    setCompanionWindowOpen(true);
+    return true;
+  }, []);
+
   const handleNavigate = useCallback(
     async (action: 'start' | 'next' | 'prev' | 'jump' | 'list', index?: number) => {
       if (!session || session.status === 'ended') return;
+      const navStart = performance.now();
       setIsEditMenuOpen(false);
+      setCompanionBlockedUrl(null);
       if (action !== 'list') {
         setIsNavigating(true);
+      }
+
+      // Compute synchronous predicted target so Companion popup opens inside the user click gesture
+      let syncOpenedUrl: string | null = null;
+      let syncPopupSucceeded = false;
+      if (action !== 'list' && extensionMode !== 'extension') {
+        const predicted = navigateWorkSession(session, action, index);
+        if (predicted.targetItem?.url) {
+          const syncRaw = itemsMap.get(predicted.targetItem.pwaId)?.url || predicted.targetItem.url;
+          const syncNormalized = normalizeLaunchUrl(syncRaw) || syncRaw;
+          if (syncNormalized) {
+            syncOpenedUrl = syncNormalized;
+            syncPopupSucceeded = openCompanionTargetWindow(syncNormalized, session.id);
+          }
+        }
       }
 
       try {
@@ -342,6 +609,9 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
 
         if (action === 'list' || !nextSession || !targetItem?.url) {
           setIsNavigating(false);
+          publishTimings({
+            lastNavigationMs: Math.round((performance.now() - navStart) * 10) / 10,
+          });
           return;
         }
 
@@ -352,44 +622,58 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
           return;
         }
 
-        // Fast-path: let the MV3 extension navigate this exact tab while preserving the top bar & webNavigation tracking
-        const extRes = await sendToExtension(
-          {
-            type: 'HUBPWA_NAVIGATE_TAB_TO_URL',
-            sessionId: nextSession.id,
-            pwaId: targetItem.pwaId,
-            index: nextSession.currentIndex,
-            url: targetUrl,
-            action,
-            profileDirectory: nextSession.profileDirectory,
-            session: nextSession,
-          },
-          80
-        );
+        // Fast-path when MV3 extension is present: extension navigates this tab and keeps its persistent HUD
+        if (extensionMode !== 'companion') {
+          const extRes = await sendToExtension(
+            {
+              type: 'HUBPWA_NAVIGATE_TAB_TO_URL',
+              sessionId: nextSession.id,
+              pwaId: targetItem.pwaId,
+              index: nextSession.currentIndex,
+              url: targetUrl,
+              action,
+              profileDirectory: nextSession.profileDirectory,
+              session: nextSession,
+            },
+            100
+          );
 
-        if (extRes && extRes.ok && extRes.handled) {
-          return;
+          if (extRes && extRes.ok && extRes.handled) {
+            publishTimings({
+              lastNavigationMs: Math.round((performance.now() - navStart) * 10) / 10,
+            });
+            return;
+          }
         }
 
-        // Self-sufficient fallback: record access with keepalive and navigate the current tab immediately
-        void fetch(`/api/work-sessions/${encodeURIComponent(nextSession.id)}/record-navigation`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
-          body: JSON.stringify({
-            pwaId: targetItem.pwaId,
-            index: nextSession.currentIndex,
-            ok: true,
-            finalUrl: targetUrl,
-          }),
-        }).catch(() => {});
+        // Companion HUD fallback: NEVER replace the Hub WorkSessionPage with window.location.assign!
+        // Keep this HUD window open and manage the target PWA in the dedicated Companion popup window.
+        let opened = syncPopupSucceeded;
+        if (syncOpenedUrl !== targetUrl) {
+          opened = openCompanionTargetWindow(targetUrl, nextSession.id);
+        }
 
-        window.location.assign(targetUrl);
+        setIsNavigating(false);
+        if (!opened) {
+          setCompanionBlockedUrl(targetUrl);
+          showToastNotice('Pop-up bloqueado: clique em "Abrir Janela da PWA" no painel abaixo.');
+        }
+        publishTimings({
+          lastNavigationMs: Math.round((performance.now() - navStart) * 10) / 10,
+        });
       } catch {
         setIsNavigating(false);
       }
     },
-    [session, itemsMap, sendToExtension]
+    [
+      session,
+      itemsMap,
+      extensionMode,
+      sendToExtension,
+      openCompanionTargetWindow,
+      publishTimings,
+      showToastNotice,
+    ]
   );
 
   const handleRecordEffectiveNavigation = useCallback(
@@ -573,7 +857,10 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#0d0e12] text-neutral-200 flex items-center justify-center text-sm">
+      <div
+        data-testid="work-session-loading"
+        className="min-h-screen bg-[#0d0e12] text-neutral-200 flex items-center justify-center text-sm"
+      >
         Carregando Página de Trabalho...
       </div>
     );
@@ -581,15 +868,29 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
 
   if (error || !session) {
     return (
-      <div className="min-h-screen bg-[#0d0e12] text-neutral-200 flex flex-col items-center justify-center p-6 text-center gap-3">
+      <div
+        data-testid="work-session-error"
+        className="min-h-screen bg-[#0d0e12] text-neutral-200 flex flex-col items-center justify-center p-6 text-center gap-3"
+      >
         <AlertTriangle className="w-8 h-8 text-amber-400" />
         <h1 className="text-base font-bold text-white">{error || 'Sessão indisponível'}</h1>
-        <a
-          href="/"
-          className="px-3.5 py-1.5 rounded-md bg-emerald-400 text-neutral-950 font-semibold text-xs"
-        >
-          Voltar ao HubPWA
-        </a>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="work-session-retry-btn"
+            onClick={() => void loadSession(false)}
+            className="px-3.5 py-1.5 rounded-md bg-[#1a1e28] hover:bg-[#242a38] border border-white/[0.12] text-neutral-100 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Tentar novamente</span>
+          </button>
+          <a
+            href="/"
+            className="px-3.5 py-1.5 rounded-md bg-emerald-400 text-neutral-950 font-semibold text-xs"
+          >
+            Voltar ao HubPWA
+          </a>
+        </div>
       </div>
     );
   }
@@ -870,7 +1171,7 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
                             className="mt-0.5 w-full h-7 px-2 rounded bg-[#141720] border border-white/[0.1] text-white text-xs focus:outline-none focus:border-emerald-500"
                           />
                           <datalist id="ws-group-options">
-                            {existingGroups.map((g) => (
+                            {effectiveGroups.map((g) => (
                               <option key={g} value={g} />
                             ))}
                           </datalist>
@@ -1122,7 +1423,7 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
                           className="w-full h-7 px-2 rounded bg-[#0b0d12] border border-white/[0.1] text-white text-xs font-mono"
                         >
                           <option value="">Sem perfil</option>
-                          {availableProfiles.map((prof) => {
+                          {effectiveProfiles.map((prof) => {
                             const disp = formatChromeProfileDisplay({ profileDirectory: prof.directory });
                             return (
                               <option key={prof.directory} value={prof.directory}>
@@ -1533,13 +1834,99 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
         ) : (
           <div
             data-testid="work-session-viewport-area"
-            className="flex-1 w-full flex items-center justify-center p-6 text-xs text-neutral-500"
+            className="flex-1 w-full flex items-center justify-center p-6"
           >
-            {isNavigating
-              ? `Abrindo ${displayName} (${displayDomain})...`
-              : session.status === 'ended'
-              ? 'Sessão encerrada.'
-              : ''}
+            {isNavigating ? (
+              <div className="text-xs text-neutral-400">
+                Abrindo {displayName} ({displayDomain})...
+              </div>
+            ) : session.status === 'ended' ? (
+              <div className="text-xs text-neutral-400">Sessão encerrada.</div>
+            ) : activeSessionItem ? (
+              <div
+                data-testid="work-session-companion-panel"
+                className="w-full max-w-lg rounded-xl border border-white/[0.1] bg-[#14151a] p-5 space-y-4 text-xs"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <PWAIcon
+                      icon={currentPwa?.icon || activeSessionItem.icon}
+                      name={displayName}
+                      url={displayUrl}
+                      size="md"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-white truncate">{displayName}</div>
+                      <div className="text-[11px] text-neutral-400 font-mono truncate">{displayUrl}</div>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded border text-[11px] font-semibold shrink-0 ${
+                      displayAccessed
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                        : displayFailed
+                        ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                        : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                    }`}
+                  >
+                    {displayAccessed ? 'Acessada' : displayFailed ? 'Falhou' : 'Pendente'}
+                  </span>
+                </div>
+
+                {companionBlockedUrl && (
+                  <div
+                    data-testid="work-session-popup-blocked"
+                    className="p-2.5 rounded-lg bg-amber-500/12 border border-amber-500/35 text-amber-200 text-[11px]"
+                  >
+                    O navegador bloqueou a abertura automática da janela externa. Clique abaixo para abrir e
+                    preservar esta barra de controle ativa.
+                  </div>
+                )}
+
+                <div className="text-[11px] text-neutral-400 leading-relaxed">
+                  {companionWindowOpen
+                    ? 'A PWA está aberta na janela auxiliar desta sessão. Esta barra permanece fixa para controlar o avanço, editar propriedades e confirmar o acesso.'
+                    : 'Use os controles abaixo para abrir a janela auxiliar da PWA ou confirmar o resultado do acesso sem perder o HUD.'}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="work-session-companion-open-btn"
+                    onClick={() => {
+                      const target = normalizeLaunchUrl(displayUrl) || displayUrl;
+                      if (target) openCompanionTargetWindow(target, session.id);
+                    }}
+                    className="h-8 px-3 rounded-md bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>{companionWindowOpen ? 'Focar / Reabrir PWA' : 'Abrir Janela da PWA'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="work-session-companion-confirm-btn"
+                    onClick={() => void handleRecordEffectiveNavigation(true)}
+                    className="h-8 px-3 rounded-md bg-emerald-400 hover:bg-emerald-300 text-neutral-950 font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Confirmar Acesso</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="work-session-companion-fail-btn"
+                    onClick={() =>
+                      void handleRecordEffectiveNavigation(false, undefined, 'Falha informada pelo usuário')
+                    }
+                    className="h-8 px-3 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>Marcar Falha</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         )}
       </main>

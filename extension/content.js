@@ -3,15 +3,30 @@
   'use strict';
 
   // Skip duplicating UI inside the HubPWA web app itself (which renders the full React WorkSessionPage top bar)
+  var isLocalHubHost =
+    location.hostname === '127.0.0.1' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '::1';
+  var urlParams = new URLSearchParams(location.search);
+  var wsParam = urlParams.get('workSession');
   var isHubAppPage =
-    Boolean(document.getElementById('root')) &&
-    (location.hostname === '127.0.0.1' ||
-      location.hostname === 'localhost' ||
-      Boolean(document.querySelector('[data-testid="control-toolbar"], [data-testid="work-session-page"]')));
+    (isLocalHubHost &&
+      (location.port === '3000' ||
+        location.port === '3030' ||
+        Boolean(wsParam) ||
+        Boolean(document.getElementById('root')))) ||
+    Boolean(document.querySelector('[data-testid="control-toolbar"], [data-testid="work-session-page"]'));
 
   if (isHubAppPage) {
     // Bridge HubPWA window <-> extension background service worker
     try {
+      window.postMessage(
+        {
+          source: 'hubpwa-extension',
+          payload: { type: 'HUBPWA_EXTENSION_READY', version: '1.0.0' },
+        },
+        '*'
+      );
       chrome.runtime.sendMessage(
         {
           type: 'HUBPWA_REGISTER_ORIGIN',
@@ -21,13 +36,11 @@
           void chrome.runtime.lastError;
         }
       );
-      var params = new URLSearchParams(location.search);
-      var wsId = params.get('workSession');
-      if (wsId) {
+      if (wsParam) {
         chrome.runtime.sendMessage(
           {
             type: 'HUBPWA_BIND_WORK_TAB',
-            sessionId: wsId,
+            sessionId: wsParam,
           },
           function () {
             void chrome.runtime.lastError;
@@ -247,6 +260,24 @@
     return null;
   }
 
+  function normalizeMoneyDateInput(raw) {
+    var clean = String(raw || '').trim();
+    if (!clean) return '';
+    var parts = clean.split('/');
+    if (parts.length === 2) {
+      var dd = parts[0].replace(/\D/g, '').slice(0, 2);
+      var mm = parts[1].replace(/\D/g, '').slice(0, 2);
+      if (dd && mm) {
+        return dd.padStart(2, '0') + '/' + mm.padStart(2, '0');
+      }
+    }
+    var digits = clean.replace(/\D/g, '').slice(0, 4);
+    if (digits.length === 4) {
+      return digits.slice(0, 2) + '/' + digits.slice(2, 4);
+    }
+    return clean.slice(0, 5);
+  }
+
   function syncBodyTopOffset(shouldShow) {
     if (!document.body) return;
     if (shouldShow && !document.fullscreenElement) {
@@ -296,19 +327,24 @@
 
   async function refreshHubMetadata() {
     var curBefore = getCurrentSessionItem();
-    var res = await Promise.all([
-      sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/state' }),
-      sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/chrome-profiles' }),
-      state.session
-        ? sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/work-sessions/' + encodeURIComponent(state.session.id) })
-        : Promise.resolve(null),
-    ]);
-    if (res[0] && res[0].ok && res[0].data) applyHubStatePayload(res[0].data);
-    if (res[1] && res[1].ok && res[1].data && Array.isArray(res[1].data.profiles)) {
-      state.profiles = res[1].data.profiles;
-    }
-    if (res[2] && res[2].ok && res[2].data && res[2].data.session) {
-      state.session = res[2].data.session;
+    if (state.session && state.session.id) {
+      var wsRes = await sendBg({
+        type: 'HUBPWA_API_FETCH',
+        path: '/api/work-sessions/' + encodeURIComponent(state.session.id) + '?includeMeta=1',
+      });
+      if (wsRes && wsRes.ok && wsRes.data) {
+        var d = wsRes.data;
+        if (d.session) state.session = d.session;
+        if (d.itemsMeta && typeof d.itemsMeta === 'object') {
+          state.pwasMap = Object.assign({}, state.pwasMap, d.itemsMeta);
+        }
+        if (Array.isArray(d.folders)) state.folders = d.folders;
+        if (Array.isArray(d.groups)) state.groups = d.groups;
+        if (Array.isArray(d.chromeProfiles)) state.profiles = d.chromeProfiles;
+      }
+    } else {
+      var fallback = await sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/state' });
+      if (fallback && fallback.ok && fallback.data) applyHubStatePayload(fallback.data);
     }
     var curAfter = getCurrentSessionItem();
     var pwaAfter = curAfter ? state.pwasMap[curAfter.pwaId] || curAfter : null;
@@ -841,6 +877,9 @@
                 ? '<div class="hp-acc-body">' +
                   '<div class="hp-row"><span>Total de acessos: <strong>' + (pwaData.accessCount || 0) + '</strong></span>' +
                   '<button type="button" class="hp-btn hp-btn-sm" data-act="toggle-access">' + (accessedToday ? 'Marcar Pendente' : 'Marcar Acessada') + '</button></div>' +
+                  '<div class="hp-row" style="margin-top:4px;gap:6px;">' +
+                  '<button type="button" class="hp-btn hp-btn-primary hp-btn-sm" style="flex:1;justify-content:center;" data-act="confirm-nav">Confirmar Acesso</button>' +
+                  '<button type="button" class="hp-btn hp-btn-danger hp-btn-sm" style="flex:1;justify-content:center;" data-act="fail-nav">Marcar Falha</button></div>' +
                   '<label class="hp-label">$ Data (DD/MM)</label>' +
                   '<div class="hp-row" style="margin-top:4px;"><input class="hp-input" style="margin-top:0;flex:1;" maxlength="5" placeholder="DD/MM" data-field="moneyDate" value="' + escapeHtml(moneyDate) + '" />' +
                   '<button type="button" class="hp-btn hp-btn-sm" data-act="save-money-date">Aplicar $</button></div>' +
@@ -967,9 +1006,33 @@
             void patchCurrentPWA({ temperature: nextTemp }, 'Temperatura atualizada.');
           } else if (act === 'toggle-access') {
             void patchCurrentPWA({ toggleAccessedToday: true }, 'Status atualizado.');
+          } else if ((act === 'confirm-nav' || act === 'fail-nav') && state.session && curItem) {
+            var isOkNav = act === 'confirm-nav';
+            sendBg({
+              type: 'HUBPWA_API_FETCH',
+              path: '/api/work-sessions/' + encodeURIComponent(state.session.id) + '/record-navigation',
+              options: {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  pwaId: curItem.pwaId,
+                  index: state.session.currentIndex,
+                  ok: isOkNav,
+                  finalUrl: location.href,
+                  errorMessage: isOkNav ? undefined : 'Falha manual',
+                }),
+              },
+            }).then(function (r) {
+              if (r && r.ok && r.data) {
+                if (r.data.session) state.session = r.data.session;
+                if (r.data.item && r.data.item.id) state.pwasMap[r.data.item.id] = r.data.item;
+                showSaveMessage(isOkNav ? 'Acesso confirmado.' : 'Falha registrada.');
+              }
+            });
           } else if (act === 'save-money-date' && pwaData) {
             var mdInput = drawer.querySelector('[data-field="moneyDate"]');
-            var val = mdInput ? mdInput.value.trim() : '';
+            var val = normalizeMoneyDateInput(mdInput ? mdInput.value : '');
+            if (mdInput) mdInput.value = val;
             void patchCurrentPWA(
               { flags: Object.assign({}, pwaData.flags || {}, { moneyDate: val }) },
               'Data ($) atualizada.'
@@ -1157,6 +1220,18 @@
     } else if (msg.type === 'HUBPWA_ORIENTATION_UPDATED' && msg.tabState) {
       state.tabOrientation = msg.tabState;
       renderUI();
+    } else if (msg.type === 'HUBPWA_METADATA_READY') {
+      if (msg.session) state.session = msg.session;
+      if (msg.itemsMeta && typeof msg.itemsMeta === 'object') {
+        state.pwasMap = Object.assign({}, state.pwasMap, msg.itemsMeta);
+      }
+      if (Array.isArray(msg.folders)) state.folders = msg.folders;
+      if (Array.isArray(msg.groups)) state.groups = msg.groups;
+      if (Array.isArray(msg.profiles)) state.profiles = msg.profiles;
+      if (msg.iconDataUrl) state.iconDataUrl = msg.iconDataUrl;
+      renderUI();
+    } else if (msg.type === 'HUBPWA_HUB_SYNC_EVENT') {
+      void refreshHubMetadata();
     } else if (msg.type === 'HUBPWA_SESSION_UPDATED') {
       if (msg.session) state.session = msg.session;
       if (msg.updatedPwa && msg.updatedPwa.id) {
@@ -1184,7 +1259,7 @@
       state.config = res.config || null;
       state.session = res.session || null;
       if (res.hubState) applyHubStatePayload(res.hubState);
-      if (Array.isArray(res.profiles)) state.profiles = res.profiles;
+      if (Array.isArray(res.profiles) && res.profiles.length > 0) state.profiles = res.profiles;
       if (res.iconDataUrl) state.iconDataUrl = res.iconDataUrl;
       state.panelVisible = Boolean(res.config && res.config.panelVisible);
       if (res.tabOrientation) state.tabOrientation = res.tabOrientation;
@@ -1203,5 +1278,13 @@
 
   if (document.body) {
     observer.observe(document.body, { childList: true, subtree: true });
+  } else {
+    document.addEventListener('DOMContentLoaded', function () {
+      if (document.body) {
+        observer.observe(document.body, { childList: true, subtree: true });
+        scanAndFilterPopups();
+      }
+      renderUI();
+    });
   }
 })();

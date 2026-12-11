@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useMemo, useCallback } from 'react';
 import {
   PWAItem,
   PWAFolder,
@@ -18,25 +18,63 @@ import { TopBar, TopBarActivityStatus } from './components/TopBar';
 import { ControlToolbar } from './components/ControlToolbar';
 import { BatchActionsBar } from './components/BatchActionsBar';
 import { CardsView } from './components/CardsView';
-import { MiniCardsView } from './components/MiniCardsView';
-import { DenseGridView } from './components/DenseGridView';
-import { CompactTableView } from './components/CompactTableView';
-import { FolderView } from './components/FolderView';
-import { WorkSessionPage } from './components/WorkSessionPage';
-import { FloatingWorkMenu } from './components/FloatingWorkMenu';
-import { ExtensionControlsModal } from './components/ExtensionControlsModal';
-import { AddEditPWAModal } from './components/AddEditPWAModal';
-import { BackupModal } from './components/BackupModal';
-import { GitHubUpdateModal } from './components/GitHubUpdateModal';
-import { AutostartModal } from './components/AutostartModal';
-import { FolderManagerModal } from './components/FolderManagerModal';
-import { GroupManagerModal } from './components/GroupManagerModal';
-import { BatchEditModal } from './components/BatchEditModal';
-import { ClonePWAProfileModal } from './components/ClonePWAProfileModal';
-import { AccessHistoryModal } from './components/AccessHistoryModal';
-import { DeleteConfirmModal, DedupePreviewGroup } from './components/DeleteConfirmModal';
-import { QuickAssignFolderModal } from './components/QuickAssignFolderModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import type { DedupePreviewGroup } from './components/DeleteConfirmModal';
+
+const MiniCardsView = lazy(() =>
+  import('./components/MiniCardsView').then((m) => ({ default: m.MiniCardsView }))
+);
+const DenseGridView = lazy(() =>
+  import('./components/DenseGridView').then((m) => ({ default: m.DenseGridView }))
+);
+const CompactTableView = lazy(() =>
+  import('./components/CompactTableView').then((m) => ({ default: m.CompactTableView }))
+);
+const FolderView = lazy(() =>
+  import('./components/FolderView').then((m) => ({ default: m.FolderView }))
+);
+const WorkSessionPage = lazy(() =>
+  import('./components/WorkSessionPage').then((m) => ({ default: m.WorkSessionPage }))
+);
+const FloatingWorkMenu = lazy(() =>
+  import('./components/FloatingWorkMenu').then((m) => ({ default: m.FloatingWorkMenu }))
+);
+const ExtensionControlsModal = lazy(() =>
+  import('./components/ExtensionControlsModal').then((m) => ({ default: m.ExtensionControlsModal }))
+);
+const AddEditPWAModal = lazy(() =>
+  import('./components/AddEditPWAModal').then((m) => ({ default: m.AddEditPWAModal }))
+);
+const BackupModal = lazy(() =>
+  import('./components/BackupModal').then((m) => ({ default: m.BackupModal }))
+);
+const GitHubUpdateModal = lazy(() =>
+  import('./components/GitHubUpdateModal').then((m) => ({ default: m.GitHubUpdateModal }))
+);
+const AutostartModal = lazy(() =>
+  import('./components/AutostartModal').then((m) => ({ default: m.AutostartModal }))
+);
+const FolderManagerModal = lazy(() =>
+  import('./components/FolderManagerModal').then((m) => ({ default: m.FolderManagerModal }))
+);
+const GroupManagerModal = lazy(() =>
+  import('./components/GroupManagerModal').then((m) => ({ default: m.GroupManagerModal }))
+);
+const BatchEditModal = lazy(() =>
+  import('./components/BatchEditModal').then((m) => ({ default: m.BatchEditModal }))
+);
+const ClonePWAProfileModal = lazy(() =>
+  import('./components/ClonePWAProfileModal').then((m) => ({ default: m.ClonePWAProfileModal }))
+);
+const AccessHistoryModal = lazy(() =>
+  import('./components/AccessHistoryModal').then((m) => ({ default: m.AccessHistoryModal }))
+);
+const DeleteConfirmModal = lazy(() =>
+  import('./components/DeleteConfirmModal').then((m) => ({ default: m.DeleteConfirmModal }))
+);
+const QuickAssignFolderModal = lazy(() =>
+  import('./components/QuickAssignFolderModal').then((m) => ({ default: m.QuickAssignFolderModal }))
+);
 import { createDefaultExtensionConfig } from './utils/extensionConfigLogic';
 import {
   filterAndSortPWAs,
@@ -189,10 +227,12 @@ export default function App() {
   }, []);
 
   const refreshStateSilent = useCallback(async () => {
+    if (showWorkPage) return;
     await loadData(true);
-  }, [loadData]);
+  }, [loadData, showWorkPage]);
 
   useEffect(() => {
+    if (showWorkPage) return;
     void loadData(false);
 
     const es = new EventSource('/api/events');
@@ -219,7 +259,7 @@ export default function App() {
       eventNames.forEach((ev) => es.removeEventListener(ev, handleSync));
       es.close();
     };
-  }, [loadData]);
+  }, [loadData, showWorkPage]);
 
   const openWorkSessionView = useCallback((sessionId: string) => {
     setUrlSessionId(sessionId);
@@ -835,22 +875,30 @@ export default function App() {
     const targetSessionId = urlSessionId || activeSession?.id || '';
     return (
       <ErrorBoundary>
-        <WorkSessionPage
-          sessionId={targetSessionId}
-          items={pwas}
-          folders={folders}
-          existingGroups={groups}
-          availableProfiles={chromeProfiles}
-          onRefreshState={refreshStateSilent}
-          onOpenExtensionControls={() => setIsExtensionModalOpen(true)}
-          onBackToHub={closeWorkSessionView}
-        />
-        {isExtensionModalOpen && (
-          <ExtensionControlsModal
-            isOpen={isExtensionModalOpen}
-            onClose={() => setIsExtensionModalOpen(false)}
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#0d0e12] text-neutral-300 flex items-center justify-center text-sm">
+              Abrindo Página de Trabalho...
+            </div>
+          }
+        >
+          <WorkSessionPage
+            sessionId={targetSessionId}
+            items={pwas}
+            folders={folders}
+            existingGroups={groups}
+            availableProfiles={chromeProfiles}
+            onRefreshState={refreshStateSilent}
+            onOpenExtensionControls={() => setIsExtensionModalOpen(true)}
+            onBackToHub={closeWorkSessionView}
           />
-        )}
+          {isExtensionModalOpen && (
+            <ExtensionControlsModal
+              isOpen={isExtensionModalOpen}
+              onClose={() => setIsExtensionModalOpen(false)}
+            />
+          )}
+        </Suspense>
       </ErrorBoundary>
     );
   }
@@ -1107,97 +1155,105 @@ export default function App() {
               onViewHistory={(item) => setHistoryPwa(item)}
             />
           ) : viewDensity === 'mini-cards' ? (
-            <MiniCardsView
-              items={filteredPwas}
-              todayStr={todayStr}
-              selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
-              onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onLaunch={(item) => void handleLaunchPwa(item)}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-neutral-500">Carregando visualização...</div>}>
+              <MiniCardsView
+                items={filteredPwas}
+                todayStr={todayStr}
+                selectedIds={selectedPwaIds}
+                onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
+                onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
+                onLaunch={(item) => void handleLaunchPwa(item)}
+              />
+            </Suspense>
           ) : viewDensity === 'dense-grid' ? (
-            <DenseGridView
-              items={filteredPwas}
-              todayStr={todayStr}
-              selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
-              onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onLaunch={(item) => void handleLaunchPwa(item)}
-              onToggleStatus={(item) => void handleToggleStatusPwa(item)}
-              onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
-              onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
-              onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
-              onTogglePin={(item) => void handleTogglePinPwa(item)}
-              onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
-              onEdit={(item) => setEditingPwa(item)}
-              onClone={(item) => setCloningPwa(item)}
-              onDelete={requestDeleteSingle}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-neutral-500">Carregando visualização...</div>}>
+              <DenseGridView
+                items={filteredPwas}
+                todayStr={todayStr}
+                selectedIds={selectedPwaIds}
+                onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
+                onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
+                onLaunch={(item) => void handleLaunchPwa(item)}
+                onToggleStatus={(item) => void handleToggleStatusPwa(item)}
+                onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
+                onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
+                onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
+                onTogglePin={(item) => void handleTogglePinPwa(item)}
+                onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
+                onEdit={(item) => setEditingPwa(item)}
+                onClone={(item) => setCloningPwa(item)}
+                onDelete={requestDeleteSingle}
+              />
+            </Suspense>
           ) : viewDensity === 'compact-table' ? (
-            <CompactTableView
-              items={filteredPwas}
-              todayStr={todayStr}
-              folders={folders}
-              selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
-              onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onLaunch={(item) => void handleLaunchPwa(item)}
-              onToggleStatus={(item) => void handleToggleStatusPwa(item)}
-              onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
-              onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
-              onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
-              onTogglePin={(item) => void handleTogglePinPwa(item)}
-              onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
-              onEdit={(item) => setEditingPwa(item)}
-              onClone={(item) => setCloningPwa(item)}
-              onDelete={requestDeleteSingle}
-              onViewHistory={(item) => setHistoryPwa(item)}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-neutral-500">Carregando tabela...</div>}>
+              <CompactTableView
+                items={filteredPwas}
+                todayStr={todayStr}
+                folders={folders}
+                selectedIds={selectedPwaIds}
+                onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
+                onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
+                onLaunch={(item) => void handleLaunchPwa(item)}
+                onToggleStatus={(item) => void handleToggleStatusPwa(item)}
+                onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
+                onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
+                onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
+                onTogglePin={(item) => void handleTogglePinPwa(item)}
+                onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
+                onEdit={(item) => setEditingPwa(item)}
+                onClone={(item) => setCloningPwa(item)}
+                onDelete={requestDeleteSingle}
+                onViewHistory={(item) => setHistoryPwa(item)}
+              />
+            </Suspense>
           ) : (
-            <FolderView
-              allItems={pwas}
-              filteredItems={filteredPwas}
-              folders={folders}
-              currentFolderId={selectedFolderId}
-              onNavigateFolder={(folderId) => setSelectedFolderId(folderId)}
-              todayStr={todayStr}
-              groupColors={groupColors}
-              selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
-              onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onToggleSelectAll={handleSelectAll}
-              onLaunch={(item) => void handleLaunchPwa(item)}
-              onToggleStatus={(item) => void handleToggleStatusPwa(item)}
-              onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
-              onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
-              onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
-              onTogglePin={(item) => void handleTogglePinPwa(item)}
-              onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
-              onEdit={(item) => setEditingPwa(item)}
-              onClone={(item) => setCloningPwa(item)}
-              onDelete={requestDeleteSingle}
-              onRefreshIcon={(item) => void handleRefreshIconPwa(item)}
-              onSaveCustomIcon={(item, iconUrl) => void handleSaveCustomIconPwa(item, iconUrl)}
-              onMoveToFolder={(ids, folderId) => void handleMoveToFolder(ids, folderId)}
-              onCreateFolder={async (name, color, parentId) => {
-                await fetch('/api/folders', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ name, color, parentId }),
-                });
-                await loadData(true);
-              }}
-              onDeleteFolder={async (folderId) => {
-                await fetch(`/api/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
-                await loadData(true);
-              }}
-              onOpenFolderManager={() => setIsFolderManagerOpen(true)}
-              onOpenQuickAssign={(folderId) => {
-                const folder = folders.find((f) => f.id === folderId) || null;
-                setQuickAssignFolder(folder);
-              }}
-              onViewHistory={(item) => setHistoryPwa(item)}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-neutral-500">Carregando pastas...</div>}>
+              <FolderView
+                allItems={pwas}
+                filteredItems={filteredPwas}
+                folders={folders}
+                currentFolderId={selectedFolderId}
+                onNavigateFolder={(folderId) => setSelectedFolderId(folderId)}
+                todayStr={todayStr}
+                groupColors={groupColors}
+                selectedIds={selectedPwaIds}
+                onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
+                onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
+                onToggleSelectAll={handleSelectAll}
+                onLaunch={(item) => void handleLaunchPwa(item)}
+                onToggleStatus={(item) => void handleToggleStatusPwa(item)}
+                onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
+                onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
+                onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
+                onTogglePin={(item) => void handleTogglePinPwa(item)}
+                onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
+                onEdit={(item) => setEditingPwa(item)}
+                onClone={(item) => setCloningPwa(item)}
+                onDelete={requestDeleteSingle}
+                onRefreshIcon={(item) => void handleRefreshIconPwa(item)}
+                onSaveCustomIcon={(item, iconUrl) => void handleSaveCustomIconPwa(item, iconUrl)}
+                onMoveToFolder={(ids, folderId) => void handleMoveToFolder(ids, folderId)}
+                onCreateFolder={async (name, color, parentId) => {
+                  await fetch('/api/folders', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name, color, parentId }),
+                  });
+                  await loadData(true);
+                }}
+                onDeleteFolder={async (folderId) => {
+                  await fetch(`/api/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
+                  await loadData(true);
+                }}
+                onOpenFolderManager={() => setIsFolderManagerOpen(true)}
+                onOpenQuickAssign={(folderId) => {
+                  const folder = folders.find((f) => f.id === folderId) || null;
+                  setQuickAssignFolder(folder);
+                }}
+                onViewHistory={(item) => setHistoryPwa(item)}
+              />
+            </Suspense>
           )}
         </main>
 
@@ -1233,6 +1289,7 @@ export default function App() {
         />
 
         {/* Floating Work Menu on main Hub if session is active */}
+        <Suspense fallback={null}>
         {activeSession && activeSession.status === 'active' && (
           <FloatingWorkMenu
             session={activeSession}
@@ -1544,6 +1601,7 @@ export default function App() {
             onClose={() => setDeleteConfirmState(null)}
           />
         )}
+        </Suspense>
       </div>
     </ErrorBoundary>
   );

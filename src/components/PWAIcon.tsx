@@ -85,13 +85,6 @@ export const PWAIcon: React.FC<PWAIconProps> = ({
     }
   }
 
-  // Pre-warm server icon resolution cache on mount if domain exists
-  useEffect(() => {
-    if (domain && domain !== 'app.com' && domain !== 'seu-app.com') {
-      fetch(`/api/icon/resolve?domain=${encodeURIComponent(domain)}&name=${encodeURIComponent(name)}`).catch(() => {});
-    }
-  }, [domain, name]);
-
   // Reset fallback index when candidate inputs change
   useEffect(() => {
     setCurrentSourceIndex(0);

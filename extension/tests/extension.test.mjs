@@ -194,3 +194,24 @@ test('Antipopup: CSS selector builder and undo/restore stack work reliably', () 
   assert.equal(stack.pop().id, 'b2');
   assert.equal(stack.size(), 0);
 });
+
+test('MV3 Manifest, background.js, and content.js expose document_start, HUBPWA_PING, metadata push, SSE sync, and navToken contracts', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../manifest.json'), 'utf-8'));
+  const bgSrc = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf-8');
+  const contentSrc = fs.readFileSync(path.resolve(__dirname, '../content.js'), 'utf-8');
+
+  assert.equal(manifest.content_scripts[0].run_at, 'document_start');
+
+  assert.match(bgSrc, /HUBPWA_PING/);
+  assert.match(bgSrc, /HUBPWA_METADATA_READY/);
+  assert.match(bgSrc, /HUBPWA_HUB_SYNC_EVENT/);
+  assert.match(bgSrc, /\?includeMeta=1/);
+  assert.match(bgSrc, /navToken/);
+  assert.match(bgSrc, /ensureHubSseStream/);
+
+  assert.match(contentSrc, /HUBPWA_EXTENSION_READY/);
+  assert.match(contentSrc, /confirm-nav/);
+  assert.match(contentSrc, /fail-nav/);
+  assert.match(contentSrc, /normalizeMoneyDateInput/);
+  assert.match(contentSrc, /DOMContentLoaded/);
+});

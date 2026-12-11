@@ -170,3 +170,31 @@ test('getTemperatureDisplay and buildWorkSessionChromeCommands generate expected
   assert.ok(cmds[0].includes('--load-extension="/app/extension"'));
   assert.ok(cmds[0].includes('http://127.0.0.1:3030/?workSession=ws_123'));
 });
+
+test('WorkSession failure preserves lastError without marking accessed and ended sessions block further navigation', () => {
+  const items = [
+    makeItem({ id: 'p1', name: 'Site 1', profileDirectory: 'Profile 2' }),
+    makeItem({ id: 'p2', name: 'Site 2', profileDirectory: 'Profile 2' }),
+  ];
+  let ws = createWorkSessionState(items, { id: 'ws_err_clamp' });
+  ws = navigateWorkSession(ws, 'start').session;
+  assert.equal(ws.currentIndex, 0);
+
+  // prev at 0 stays at 0
+  const prevAtZero = navigateWorkSession(ws, 'prev');
+  assert.equal(prevAtZero.session.currentIndex, 0);
+
+  const failed = recordWorkSessionNavigation(prevAtZero.session, {
+    pwaId: 'p1',
+    ok: false,
+    errorMessage: 'Pop-up bloqueado pelo navegador',
+  });
+  assert.equal(failed.shouldMarkAccessed, false);
+  assert.equal(failed.matchedItem?.status, 'failed');
+  assert.equal(failed.matchedItem?.lastError, 'Pop-up bloqueado pelo navegador');
+
+  const ended = endWorkSessionState(failed.session);
+  const afterEnd = navigateWorkSession(ended, 'next');
+  assert.equal(afterEnd.changed, false);
+  assert.equal(afterEnd.targetItem, null);
+});

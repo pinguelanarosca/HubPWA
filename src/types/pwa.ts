@@ -142,6 +142,7 @@ export interface WorkSession {
   items: WorkSessionItem[];
   windowId?: number | null;
   tabId?: number | null;
+  lastRecordedNavToken?: string;
   createdAt: string;
   updatedAt: string;
   endedAt?: string | null;

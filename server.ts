@@ -1,8 +1,9 @@
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
+import { createServer as createViteServer, type ViteDevServer } from 'vite';
 import { parseGitHubCommitResponse, isUpdateAvailable } from './src/utils/githubUpdater.ts';
 import { copyUpdateDirectory, findExtractedRepoDirectory } from './src/utils/githubUpdaterFs.ts';
 
@@ -578,8 +579,11 @@ function getLinuxLaunchCapability() {
   };
 }
 
-// In-memory cache for web-fetched icon buffers
+// In-memory cache, in-flight deduplication, and negative TTL cache for web-fetched icon buffers
 const iconBufferCache = new Map<string, { buffer: Buffer; contentType: string }>();
+const inFlightIconFetches = new Map<string, Promise<{ buffer: Buffer; contentType: string } | null>>();
+const failedIconCache = new Map<string, number>();
+const FAILED_ICON_TTL_MS = 10 * 60_000;
 
 // Cache for local Ubuntu system icon path lookups
 const localIconCache = new Map<string, string | null>();
@@ -741,112 +745,148 @@ app.get(['/favicon.ico', '/favicon.svg'], (_req, res) => {
   return res.status(204).end();
 });
 
-async function fetchAuthenticWebIcon(domain: string): Promise<{ buffer: Buffer; contentType: string } | null> {
-  // Attempt 1: Fetch Icon Horse CDN high-resolution original app icon (reject generic fallback stand-in)
-  try {
-    const ihUrl = `https://icon.horse/icon/${domain}`;
-    const response = await fetch(ihUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (response.ok) {
-      const isStandIn =
-        response.headers.get('x-icon-fallback') === 'true' ||
-        response.headers.get('x-icon-stand-in') === 'true';
-      if (!isStandIn) {
+async function fetchAuthenticWebIcon(
+  domain: string,
+  forceRefresh: boolean = false
+): Promise<{ buffer: Buffer; contentType: string } | null> {
+  if (!forceRefresh) {
+    const failedAt = failedIconCache.get(domain);
+    if (failedAt && Date.now() - failedAt < FAILED_ICON_TTL_MS) {
+      return null;
+    }
+    const existingFlight = inFlightIconFetches.get(domain);
+    if (existingFlight) {
+      return existingFlight;
+    }
+  } else {
+    failedIconCache.delete(domain);
+  }
+
+  const runFetch = async (): Promise<{ buffer: Buffer; contentType: string } | null> => {
+    // Attempt 1: Fetch Icon Horse CDN high-resolution original app icon (reject generic fallback stand-in)
+    try {
+      const ihUrl = `https://icon.horse/icon/${domain}`;
+      const response = await fetch(ihUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (response.ok) {
+        const isStandIn =
+          response.headers.get('x-icon-fallback') === 'true' ||
+          response.headers.get('x-icon-stand-in') === 'true';
+        if (!isStandIn) {
+          const arrayBuf = await response.arrayBuffer();
+          const buf = Buffer.from(arrayBuf);
+          const ct = response.headers.get('content-type') || 'image/png';
+          if (isValidImageBuffer(buf, ct) && buf.length > 400) {
+            return { buffer: buf, contentType: ct };
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // Attempt 2: HTML Scrape for exact original apple-touch-icon, link icon or og:image from homepage
+    for (const originUrl of [`https://${domain}`, `https://www.${domain}`]) {
+      try {
+        const pageRes = await fetch(originUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+          signal: AbortSignal.timeout(2500),
+        });
+        if (pageRes.ok) {
+          const html = await pageRes.text();
+          const effectiveDomain = (() => {
+            try {
+              return new URL(pageRes.url || originUrl).hostname || domain;
+            } catch {
+              return domain;
+            }
+          })();
+          const candidateHrefs = extractHtmlIconCandidates(html, effectiveDomain).slice(0, 4);
+          for (const absIconUrl of candidateHrefs) {
+            try {
+              const imgRes = await fetch(absIconUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+                signal: AbortSignal.timeout(2500),
+              });
+              if (imgRes.ok) {
+                const arrayBuf = await imgRes.arrayBuffer();
+                const buf = Buffer.from(arrayBuf);
+                const ct = imgRes.headers.get('content-type') || 'image/png';
+                if (isValidImageBuffer(buf, ct) && buf.length > 200) {
+                  return { buffer: buf, contentType: ct };
+                }
+              }
+            } catch {
+              // try next candidate
+            }
+          }
+          break;
+        }
+      } catch {
+        // try next origin
+      }
+    }
+
+    // Attempt 3: Fetch DuckDuckGo high-res original favicon
+    try {
+      const ddgUrl = `https://icons.duckduckgo.com/ip3/${domain}.ico`;
+      const response = await fetch(ddgUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (response.ok) {
         const arrayBuf = await response.arrayBuffer();
         const buf = Buffer.from(arrayBuf);
         const ct = response.headers.get('content-type') || 'image/png';
-        if (isValidImageBuffer(buf, ct) && buf.length > 400) {
+        if (isValidImageBuffer(buf, ct) && buf.length > 1500) {
           return { buffer: buf, contentType: ct };
         }
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
 
-  // Attempt 2: HTML Scrape for exact original apple-touch-icon, link icon or og:image from homepage
-  for (const originUrl of [`https://${domain}`, `https://www.${domain}`]) {
+    // Attempt 4: Fetch Google GStatic favicon (strictly filter out tiny ~726B grey letter monograms)
     try {
-      const pageRes = await fetch(originUrl, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(3500),
+      const gstaticUrl = `https://t1.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=http://${domain}&size=128`;
+      const response = await fetch(gstaticUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
+        signal: AbortSignal.timeout(2500),
       });
-      if (pageRes.ok) {
-        const html = await pageRes.text();
-        const effectiveDomain = (() => {
-          try {
-            return new URL(pageRes.url || originUrl).hostname || domain;
-          } catch {
-            return domain;
-          }
-        })();
-        const candidateHrefs = extractHtmlIconCandidates(html, effectiveDomain);
-        for (const absIconUrl of candidateHrefs) {
-          try {
-            const imgRes = await fetch(absIconUrl, {
-              headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-              signal: AbortSignal.timeout(3000),
-            });
-            if (imgRes.ok) {
-              const arrayBuf = await imgRes.arrayBuffer();
-              const buf = Buffer.from(arrayBuf);
-              const ct = imgRes.headers.get('content-type') || 'image/png';
-              if (isValidImageBuffer(buf, ct) && buf.length > 200) {
-                return { buffer: buf, contentType: ct };
-              }
-            }
-          } catch {
-            // try next candidate
-          }
+      if (response.ok) {
+        const arrayBuf = await response.arrayBuffer();
+        const buf = Buffer.from(arrayBuf);
+        const ct = response.headers.get('content-type') || 'image/png';
+        if (isValidImageBuffer(buf, ct) && buf.length > 1200) {
+          return { buffer: buf, contentType: ct };
         }
-        break;
       }
     } catch {
-      // try next origin
+      // ignore
     }
-  }
 
-  // Attempt 3: Fetch DuckDuckGo high-res original favicon
-  try {
-    const ddgUrl = `https://icons.duckduckgo.com/ip3/${domain}.ico`;
-    const response = await fetch(ddgUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
-      signal: AbortSignal.timeout(3500),
-    });
-    if (response.ok) {
-      const arrayBuf = await response.arrayBuffer();
-      const buf = Buffer.from(arrayBuf);
-      const ct = response.headers.get('content-type') || 'image/png';
-      if (isValidImageBuffer(buf, ct) && buf.length > 1500) {
-        return { buffer: buf, contentType: ct };
+    return null;
+  };
+
+  const flight = runFetch()
+    .then((result) => {
+      if (result) {
+        failedIconCache.delete(domain);
+      } else {
+        failedIconCache.set(domain, Date.now());
       }
-    }
-  } catch {
-    // ignore
-  }
-
-  // Attempt 4: Fetch Google GStatic favicon (strictly filter out tiny ~726B grey letter monograms)
-  try {
-    const gstaticUrl = `https://t1.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=http://${domain}&size=128`;
-    const response = await fetch(gstaticUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)' },
-      signal: AbortSignal.timeout(3500),
-    });
-    if (response.ok) {
-      const arrayBuf = await response.arrayBuffer();
-      const buf = Buffer.from(arrayBuf);
-      const ct = response.headers.get('content-type') || 'image/png';
-      if (isValidImageBuffer(buf, ct) && buf.length > 1200) {
-        return { buffer: buf, contentType: ct };
+      return result;
+    })
+    .finally(() => {
+      if (inFlightIconFetches.get(domain) === flight) {
+        inFlightIconFetches.delete(domain);
       }
-    }
-  } catch {
-    // ignore
-  }
+    });
 
-  return null;
+  inFlightIconFetches.set(domain, flight);
+  return flight;
 }
 
 // Route to serve local Linux icon image files or proxy original web favicons directly
@@ -929,7 +969,7 @@ app.get('/api/icon', async (req, res) => {
       }
     }
 
-    const webIcon = await fetchAuthenticWebIcon(domain);
+    const webIcon = await fetchAuthenticWebIcon(domain, forceRefresh);
     if (webIcon) {
       iconBufferCache.set(domain, webIcon);
       res.setHeader('Content-Type', webIcon.contentType);
@@ -981,7 +1021,7 @@ app.get('/api/icon/resolve', async (req, res) => {
 
     // Pre-warm web icon into cache cleanly
     if (!iconBufferCache.has(domain)) {
-      const webIcon = await fetchAuthenticWebIcon(domain);
+      const webIcon = await fetchAuthenticWebIcon(domain, forceRefresh);
       if (webIcon) {
         iconBufferCache.set(domain, webIcon);
       }
@@ -1255,10 +1295,14 @@ function buildUnifiedHubSnapshot(db: ServerDb, forceRefreshScan = false) {
   };
 }
 
-function ensureServerPwa(db: ServerDb, id: string): ServerPWAState | null {
+function ensureServerPwa(
+  db: ServerDb,
+  id: string,
+  cachedSnapshot?: ReturnType<typeof buildUnifiedHubSnapshot>
+): ServerPWAState | null {
   if (!id) return null;
   if (db.pwas[id]) return db.pwas[id];
-  const snapshot = buildUnifiedHubSnapshot(db);
+  const snapshot = cachedSnapshot || buildUnifiedHubSnapshot(db);
   const found = snapshot.pwas.find((p) => p.id === id);
   if (!found) return null;
   const created: ServerPWAState = {
@@ -1590,9 +1634,11 @@ app.post('/api/pwas/batch-flags', (req, res) => {
     const db = getDb();
     const today = getTodayString();
     const nowIso = new Date().toISOString();
+    let cachedSnap: ReturnType<typeof buildUnifiedHubSnapshot> | undefined;
 
     ids.forEach((id: string) => {
-      const item = ensureServerPwa(db, id);
+      if (!db.pwas[id] && !cachedSnap) cachedSnap = buildUnifiedHubSnapshot(db);
+      const item = ensureServerPwa(db, id, cachedSnap);
       if (!item) return;
       const nextFlags: NonNullable<ServerPWAState['flags']> = { ...(item.flags || {}) };
 
@@ -1638,8 +1684,10 @@ app.post('/api/pwas/batch-update', (req, res) => {
       return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
     }
     const db = getDb();
+    let cachedSnap: ReturnType<typeof buildUnifiedHubSnapshot> | undefined;
     ids.forEach((id: string) => {
-      const item = ensureServerPwa(db, id);
+      if (!db.pwas[id] && !cachedSnap) cachedSnap = buildUnifiedHubSnapshot(db);
+      const item = ensureServerPwa(db, id, cachedSnap);
       if (item && patch && typeof patch === 'object') {
         if (patch.group) {
           item.group = String(patch.group).trim();
@@ -3743,9 +3791,14 @@ app.post('/api/updater/apply', async (_req, res) => {
       updatedCommit: remoteCommit,
     });
 
-    // Seamlessly spawn detached background server process on the same PORT and exit old process
-    setTimeout(() => {
+    // Seamlessly close server sockets/Vite and spawn detached background process on the same PORT
+    setTimeout(async () => {
       const currentPort = String(PORT);
+      try {
+        await shutdownServerResources();
+      } catch (closeErr) {
+        console.warn('Aviso ao encerrar servidor anterior antes de reiniciar:', closeErr);
+      }
 
       try {
         const child = spawn('npm', ['run', 'dev'], {
@@ -3761,8 +3814,8 @@ app.post('/api/updater/apply', async (_req, res) => {
 
       setTimeout(() => {
         process.exit(0);
-      }, 500);
-    }, 800);
+      }, 300);
+    }, 600);
 
     return;
   } catch (err) {
@@ -3845,6 +3898,83 @@ app.get('/api/work-sessions/:id', (req, res) => {
   if (!session) {
     return res.status(404).json({ success: false, error: 'Sessão de trabalho não encontrada.' });
   }
+  if (req.query.includeMeta === '1') {
+    let fallbackSnapshot: ReturnType<typeof buildUnifiedHubSnapshot> | null = null;
+    const itemsMeta: Record<string, PWAItem> = {};
+    const groupSet = new Set<string>(Array.isArray(db.groups) ? db.groups : ['Geral']);
+    const profileSet = new Set<string>();
+    const rawProfiles = getDiscoveredChromeProfiles();
+    rawProfiles.forEach((p) => profileSet.add(p.directory));
+    if (session.profileDirectory) profileSet.add(session.profileDirectory);
+
+    const syncedItems = session.items.map((entry) => {
+      let stored = db.pwas?.[entry.pwaId];
+      if (!stored) {
+        if (!fallbackSnapshot) fallbackSnapshot = buildUnifiedHubSnapshot(db);
+        const snapFound = fallbackSnapshot.pwas.find((p) => p.id === entry.pwaId);
+        if (snapFound) {
+          itemsMeta[entry.pwaId] = snapFound;
+          if (snapFound.group || snapFound.category) groupSet.add(snapFound.group || snapFound.category);
+          if (snapFound.profileDirectory) profileSet.add(snapFound.profileDirectory);
+          return {
+            ...entry,
+            name: snapFound.name || entry.name,
+            url: snapFound.url || entry.url,
+            icon: snapFound.icon || entry.icon,
+          };
+        }
+        return entry;
+      }
+
+      const itemObj: PWAItem = {
+        id: stored.id || entry.pwaId,
+        name: stored.name || entry.name,
+        url: stored.url || entry.url,
+        icon: stored.icon || entry.icon,
+        category: stored.category || 'Geral',
+        group: stored.group || stored.category || 'Geral',
+        folderId: stored.folderId ?? null,
+        notes: stored.notes || '',
+        rating: typeof stored.rating === 'number' ? stored.rating : stored.pinned ? 5 : 0,
+        pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
+        temperature: stored.temperature ?? null,
+        flags: stored.flags,
+        profileDirectory: stored.profileDirectory ?? entry.profileDirectory,
+        lastAccessedDate: stored.lastAccessedDate ?? null,
+        accessLogs: stored.accessLogs || [],
+        accessHistory: stored.accessHistory || [],
+        accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : 0,
+        createdAt: stored.createdAt || session.createdAt,
+      };
+      itemsMeta[entry.pwaId] = itemObj;
+      if (itemObj.group || itemObj.category) groupSet.add(itemObj.group || itemObj.category);
+      if (itemObj.profileDirectory) profileSet.add(itemObj.profileDirectory);
+      return {
+        ...entry,
+        name: itemObj.name,
+        url: itemObj.url,
+        icon: itemObj.icon,
+      };
+    });
+
+    if (profileSet.size === 0) profileSet.add('Default');
+    const chromeProfiles = Array.from(profileSet).map((dir) => {
+      const match = rawProfiles.find((p) => p.directory === dir);
+      return {
+        name: match?.displayName || (dir === 'Default' ? 'Default (Principal)' : dir),
+        directory: dir,
+      };
+    });
+
+    return res.json({
+      success: true,
+      session: { ...session, items: syncedItems },
+      itemsMeta,
+      folders: db.folders || [],
+      groups: Array.from(groupSet),
+      chromeProfiles,
+    });
+  }
   return res.json({ success: true, session });
 });
 
@@ -3857,8 +3987,13 @@ app.post('/api/work-sessions', async (req, res) => {
     if (Array.isArray(rawItems) && rawItems.length > 0) {
       selectedItems = rawItems as PWAItem[];
     } else if (Array.isArray(pwaIds) && pwaIds.length > 0) {
+      let cachedSnap: ReturnType<typeof buildUnifiedHubSnapshot> | undefined;
       selectedItems = pwaIds
-        .map((id: string) => ensureServerPwa(db, id))
+        .map((id: string) => {
+          if (db.pwas[id]) return db.pwas[id];
+          if (!cachedSnap) cachedSnap = buildUnifiedHubSnapshot(db);
+          return ensureServerPwa(db, id, cachedSnap);
+        })
         .filter(Boolean) as unknown as PWAItem[];
     }
 
@@ -4002,7 +4137,24 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
     return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
   }
 
-  const { pwaId, index, ok, finalUrl, errorMessage } = req.body || {};
+  const { pwaId, index, ok, finalUrl, errorMessage, navToken } = req.body || {};
+  const cleanNavToken = typeof navToken === 'string' && navToken.trim() ? navToken.trim() : undefined;
+  if (cleanNavToken && existing.lastRecordedNavToken === cleanNavToken) {
+    const matchedExisting =
+      existing.items.find((it) => (pwaId ? it.pwaId === pwaId : false)) ||
+      (typeof index === 'number' ? existing.items[index] : null) ||
+      null;
+    const existingItemState = matchedExisting ? db.pwas[matchedExisting.pwaId] || null : null;
+    return res.json({
+      success: true,
+      deduped: true,
+      session: existing,
+      matchedItem: matchedExisting,
+      markedAccessed: false,
+      item: existingItemState,
+    });
+  }
+
   const now = new Date();
   const recorded = recordWorkSessionNavigation(existing, {
     pwaId,
@@ -4012,7 +4164,10 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
     errorMessage: typeof errorMessage === 'string' ? errorMessage : undefined,
     now,
   });
-  db.workSessions![id] = recorded.session;
+  db.workSessions![id] = {
+    ...recorded.session,
+    ...(cleanNavToken ? { lastRecordedNavToken: cleanNavToken } : {}),
+  };
 
   let updatedPwa: ServerPWAState | null = null;
   if (recorded.shouldMarkAccessed && recorded.matchedItem) {
@@ -4098,23 +4253,143 @@ app.post('/api/work-sessions/:id/end', (req, res) => {
   return res.json({ success: true, session: ended, keepPageOpen: true });
 });
 
-// Setup Vite middleware in dev or static files in production
-async function startServer() {
-  if (process.env.NODE_ENV === 'production') {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist/index.html'));
-    });
-  } else {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+let activeHttpServer: http.Server | null = null;
+let activeViteServer: ViteDevServer | null = null;
+let serverStartPromise: Promise<http.Server> | null = null;
+let isShuttingDown = false;
+
+async function shutdownServerResources(): Promise<void> {
+  if (pendingDbFlushTimer) {
+    clearTimeout(pendingDbFlushTimer);
+    pendingDbFlushTimer = null;
+    if (inMemoryDb) {
+      saveServerDb(inMemoryDb);
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  for (const client of sseClients) {
+    try {
+      client.end();
+    } catch {
+      // ignore closed SSE streams
+    }
+  }
+  sseClients.clear();
+
+  if (activeViteServer) {
+    try {
+      await activeViteServer.close();
+    } catch {
+      // ignore close errors
+    }
+    activeViteServer = null;
+  }
+
+  if (activeHttpServer) {
+    const srv = activeHttpServer;
+    activeHttpServer = null;
+    if (srv.listening) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => resolve(), 1500);
+        srv.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        srv.closeAllConnections?.();
+      });
+    }
+  }
+}
+
+let shutdownSignalsRegistered = false;
+function registerGracefulShutdownSignals() {
+  if (shutdownSignalsRegistered) return;
+  shutdownSignalsRegistered = true;
+
+  const handleSignal = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`Encerrando HubPWA (${signal})...`);
+    shutdownServerResources()
+      .catch(() => {})
+      .finally(() => {
+        process.exit(0);
+      });
+  };
+
+  process.once('SIGINT', () => handleSignal('SIGINT'));
+  process.once('SIGTERM', () => handleSignal('SIGTERM'));
+  process.once('SIGUSR2', () => handleSignal('SIGUSR2'));
+}
+
+async function listenWithRetry(
+  httpServer: http.Server,
+  port: number,
+  maxAttempts: number = 6
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: NodeJS.ErrnoException) => {
+          httpServer.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          httpServer.off('error', onError);
+          resolve();
+        };
+        httpServer.once('error', onError);
+        httpServer.once('listening', onListening);
+        httpServer.listen(port, '0.0.0.0');
+      });
+      return;
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      if (e.code === 'EADDRINUSE' && attempt < maxAttempts) {
+        const delayMs = 250 * attempt;
+        console.warn(
+          `Porta ${port} ocupada durante reinicialização (tentativa ${attempt}/${maxAttempts}), aguardando ${delayMs}ms...`
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+// Setup Vite middleware in dev or static files in production
+async function startServer(): Promise<http.Server> {
+  if (activeHttpServer?.listening) return activeHttpServer;
+  if (serverStartPromise) return serverStartPromise;
+
+  serverStartPromise = (async () => {
+    registerGracefulShutdownSignals();
+    const httpServer = http.createServer(app);
+    activeHttpServer = httpServer;
+
+    if (process.env.NODE_ENV === 'production') {
+      app.use(express.static(path.resolve(__dirname, 'dist')));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.resolve(__dirname, 'dist/index.html'));
+      });
+    } else {
+      const hmrDisabled = process.env.DISABLE_HMR === 'true';
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: !hmrDisabled,
+          ws: { server: httpServer },
+        },
+        appType: 'spa',
+      });
+      activeViteServer = vite;
+      app.use(vite.middlewares);
+    }
+
+    await listenWithRetry(httpServer, PORT);
     console.log(`Server running at http://0.0.0.0:${PORT}`);
+
     if (process.platform === 'linux') {
       ensureX11SnapshotDaemon();
       setTimeout(() => {
@@ -4124,10 +4399,24 @@ async function startServer() {
         } catch {}
       }, 50);
     }
-  });
+
+    return httpServer;
+  })();
+
+  try {
+    return await serverStartPromise;
+  } catch (err) {
+    serverStartPromise = null;
+    await shutdownServerResources();
+    throw err;
+  }
 }
 
 if (process.env.HUBPWA_NO_LISTEN !== '1') {
-  startServer();
+  startServer().catch((err) => {
+    console.error('Falha crítica ao iniciar servidor HubPWA:', err);
+    process.exit(1);
+  });
 }
+
 

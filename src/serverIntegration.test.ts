@@ -209,3 +209,115 @@ test('Integration: WorkSession lifecycle, access recording (ok vs fail), PATCH l
   assert.ok(sseEvents.join('').includes('work_session_updated'));
   assert.ok(sseEvents.join('').includes('pwa_updated'));
 });
+
+test('Integration: WorkSession ?includeMeta=1 bundle and navToken idempotency prevent duplicate accessCount increments', async () => {
+  const testItems = [
+    {
+      id: 'tok_pwa_1',
+      name: 'Token Site A',
+      url: 'https://tokena.example.com',
+      category: 'Jogos',
+      group: 'Jogos',
+      notes: 'Obs A',
+      profileDirectory: 'Profile 6',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'tok_pwa_2',
+      name: 'Token Site B',
+      url: 'https://tokenb.example.com',
+      category: 'Jogos',
+      group: 'Jogos',
+      notes: '',
+      profileDirectory: 'Profile 6',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const seedRes = await fetch(`${baseUrl}/api/pwas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: testItems }),
+  });
+  assert.equal(seedRes.status, 200);
+
+  const wsRes = await fetch(`${baseUrl}/api/work-sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pwaIds: ['tok_pwa_1', 'tok_pwa_2'], openWindow: false }),
+  });
+  assert.equal(wsRes.status, 200);
+  const { session } = await wsRes.json();
+
+  // includeMeta=1 returns session + itemsMeta + folders + groups + chromeProfiles
+  const metaRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}?includeMeta=1`);
+  assert.equal(metaRes.status, 200);
+  const metaData = await metaRes.json();
+  assert.equal(metaData.itemsMeta.tok_pwa_1.notes, 'Obs A');
+  assert.ok(Array.isArray(metaData.folders));
+  assert.ok(Array.isArray(metaData.groups));
+  assert.ok(Array.isArray(metaData.chromeProfiles));
+
+  // Failed navigation does not increment accessCount
+  const failRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/record-navigation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pwaId: 'tok_pwa_2',
+      index: 1,
+      navToken: 'tok_fail_1',
+      ok: false,
+      errorMessage: 'Pop-up bloqueado',
+    }),
+  });
+  assert.equal(failRes.status, 200);
+  const failData = await failRes.json();
+  assert.equal(failData.markedAccessed, false);
+  assert.equal(failData.item, null);
+  assert.equal(failData.matchedItem.status, 'failed');
+
+  // Verify PWA state did NOT mark failed item as accessed
+  const pwasAfterFailRes = await fetch(`${baseUrl}/api/pwas`);
+  const pwasAfterFailData = await pwasAfterFailRes.json();
+  const tokPwa2 = pwasAfterFailData.pwas.find((it: { id: string }) => it.id === 'tok_pwa_2');
+  assert.equal(tokPwa2.accessCount, 0);
+  assert.equal(tokPwa2.lastAccessedDate, null);
+
+  // First effective navigation with navToken increments accessCount to 1
+  const okFirst = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/record-navigation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pwaId: 'tok_pwa_1',
+      index: 0,
+      navToken: 'tok_ok_1',
+      ok: true,
+      finalUrl: 'https://tokena.example.com/home',
+    }),
+  });
+  assert.equal(okFirst.status, 200);
+  const okFirstData = await okFirst.json();
+  assert.equal(okFirstData.markedAccessed, true);
+  assert.equal(okFirstData.item.accessCount, 1);
+
+  // Replay with exact same navToken MUST be deduplicated and NOT increment accessCount again
+  const okReplay = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/record-navigation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pwaId: 'tok_pwa_1',
+      index: 0,
+      navToken: 'tok_ok_1',
+      ok: true,
+      finalUrl: 'https://tokena.example.com/home',
+    }),
+  });
+  assert.equal(okReplay.status, 200);
+  const okReplayData = await okReplay.json();
+  assert.equal(okReplayData.deduped, true);
+  assert.equal(okReplayData.item.accessCount, 1);
+});
