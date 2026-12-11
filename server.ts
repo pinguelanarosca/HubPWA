@@ -4276,27 +4276,53 @@ async function shutdownServerResources(): Promise<void> {
   }
   sseClients.clear();
 
-  if (activeViteServer) {
-    try {
-      await activeViteServer.close();
-    } catch {
-      // ignore close errors
-    }
-    activeViteServer = null;
-  }
-
+  // Release the TCP listening port immediately before tearing down Vite/daemons
   if (activeHttpServer) {
     const srv = activeHttpServer;
     activeHttpServer = null;
+    try {
+      srv.closeIdleConnections?.();
+    } catch {
+      // ignore
+    }
     if (srv.listening) {
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => resolve(), 1500);
-        srv.close(() => {
+        const timer = setTimeout(() => resolve(), 1000);
+        try {
+          srv.closeAllConnections?.();
+          srv.close(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        } catch {
           clearTimeout(timer);
           resolve();
-        });
-        srv.closeAllConnections?.();
+        }
       });
+    }
+  }
+
+  if (x11DaemonProc) {
+    const proc = x11DaemonProc;
+    x11DaemonProc = null;
+    x11DaemonState = 'idle';
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+
+  if (activeViteServer) {
+    const vite = activeViteServer;
+    activeViteServer = null;
+    try {
+      await Promise.race([
+        vite.close(),
+        new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+      ]);
+    } catch {
+      // ignore close errors
     }
   }
 }
@@ -4310,6 +4336,13 @@ function registerGracefulShutdownSignals() {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`Encerrando HubPWA (${signal})...`);
+    if (activeHttpServer) {
+      try {
+        activeHttpServer.closeAllConnections?.();
+      } catch {
+        // ignore
+      }
+    }
     shutdownServerResources()
       .catch(() => {})
       .finally(() => {
@@ -4319,7 +4352,112 @@ function registerGracefulShutdownSignals() {
 
   process.once('SIGINT', () => handleSignal('SIGINT'));
   process.once('SIGTERM', () => handleSignal('SIGTERM'));
+  process.once('SIGHUP', () => handleSignal('SIGHUP'));
+  process.once('SIGQUIT', () => handleSignal('SIGQUIT'));
   process.once('SIGUSR2', () => handleSignal('SIGUSR2'));
+  process.on('exit', () => {
+    if (activeHttpServer) {
+      try {
+        activeHttpServer.closeAllConnections?.();
+        activeHttpServer.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (x11DaemonProc) {
+      try {
+        x11DaemonProc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+  });
+}
+
+function findListeningPidsOnPort(port: number): number[] {
+  if (process.platform !== 'linux') return [];
+  const pids = new Set<number>();
+  try {
+    const out = execSync(`ss -ltnp 'sport = :${port}' 2>/dev/null || true`, {
+      encoding: 'utf-8',
+      timeout: 1500,
+    });
+    for (const match of out.matchAll(/pid=(\d+)/g)) {
+      const pid = Number(match[1]);
+      if (Number.isInteger(pid) && pid > 1) pids.add(pid);
+    }
+  } catch {
+    // ignore ss failure
+  }
+  if (pids.size === 0) {
+    try {
+      const out = execSync(`lsof -t -iTCP:${port} -sTCP:LISTEN 2>/dev/null || true`, {
+        encoding: 'utf-8',
+        timeout: 1500,
+      });
+      for (const line of out.split(/\s+/)) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 1) pids.add(pid);
+      }
+    } catch {
+      // ignore lsof failure
+    }
+  }
+  return Array.from(pids);
+}
+
+function isSameWorkspaceHubServerPid(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) {
+    return false;
+  }
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ');
+    const cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
+    return cmdline.includes('server.ts') && path.resolve(cwd) === path.resolve(__dirname);
+  } catch {
+    return false;
+  }
+}
+
+async function reclaimStaleHubServerOnPort(port: number): Promise<boolean> {
+  if (process.platform !== 'linux') return false;
+  const listeningPids = findListeningPidsOnPort(port).filter(isSameWorkspaceHubServerPid);
+  if (listeningPids.length === 0) return false;
+
+  console.warn(
+    `Detectado processo anterior do HubPWA ocupando a porta ${port} (PID: ${listeningPids.join(', ')}). Solicitando encerramento...`
+  );
+  for (const pid of listeningPids) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // ignore ESRCH
+    }
+  }
+
+  // Wait up to 1400ms for graceful socket release, then force-kill if still stuck
+  for (let i = 0; i < 14; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const alive = listeningPids.some((pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!alive) return true;
+    if (i === 10) {
+      for (const pid of listeningPids) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return true;
 }
 
 async function listenWithRetry(
@@ -4327,6 +4465,7 @@ async function listenWithRetry(
   port: number,
   maxAttempts: number = 6
 ): Promise<void> {
+  let reclaimed = false;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       await new Promise<void>((resolve, reject) => {
@@ -4346,7 +4485,11 @@ async function listenWithRetry(
     } catch (err) {
       const e = err as NodeJS.ErrnoException;
       if (e.code === 'EADDRINUSE' && attempt < maxAttempts) {
-        const delayMs = 250 * attempt;
+        if (attempt >= 3 && !reclaimed) {
+          reclaimed = await reclaimStaleHubServerOnPort(port);
+          if (reclaimed) continue;
+        }
+        const delayMs = 200 * attempt;
         console.warn(
           `Porta ${port} ocupada durante reinicialização (tentativa ${attempt}/${maxAttempts}), aguardando ${delayMs}ms...`
         );
@@ -4379,7 +4522,7 @@ async function startServer(): Promise<http.Server> {
         server: {
           middlewareMode: true,
           hmr: !hmrDisabled,
-          ws: { server: httpServer },
+          ws: hmrDisabled ? false : { server: httpServer },
         },
         appType: 'spa',
       });
