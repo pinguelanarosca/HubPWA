@@ -36,12 +36,23 @@
       "icon": "/api/icon?domain=linear.app&name=Linear",
       "url": "https://linear.app",
       "profileDirectory": "Profile 1",
-      "notes": "",
+      "notes": "Sprint review diário concluído",
       "rating": 4,
       "pinned": true,
-      "lastAccessedDate": null,
-      "accessCount": 4,
-      "updatedAt": "2026-12-10T23:14:20.550Z"
+      "lastAccessedDate": "2026-12-11T00:33:29.000Z",
+      "accessCount": 5,
+      "updatedAt": "2026-12-11T00:33:47.125Z",
+      "accessLogs": [
+        "2026-12-11T00:33:29.000Z"
+      ],
+      "accessHistory": [
+        {
+          "timestamp": "2026-12-11T00:33:29.000Z",
+          "source": "hub",
+          "profileDirectory": "Profile 1",
+          "visitedUrl": "https://linear.app"
+        }
+      ]
     },
     "pwa-3": {
       "id": "pwa-3",
@@ -151,5 +162,78 @@
       "createdAt": "2026-01-01T00:00:00Z"
     }
   ],
-  "deletedIds": []
+  "deletedIds": [],
+  "workSessions": {
+    "ws_1796949031405_ibupu": {
+      "id": "ws_1796949031405_ibupu",
+      "profileDirectory": "Profile 1",
+      "status": "ended",
+      "viewMode": "navigating",
+      "currentIndex": 1,
+      "items": [
+        {
+          "pwaId": "pwa-3",
+          "name": "Notion",
+          "url": "https://notion.so",
+          "icon": "/api/icon?domain=notion.so&name=Notion",
+          "profileDirectory": "Profile 1",
+          "status": "pending"
+        },
+        {
+          "pwaId": "pwa-2",
+          "name": "Linear",
+          "url": "https://linear.app",
+          "icon": "/api/icon?domain=linear.app&name=Linear",
+          "profileDirectory": "Profile 1",
+          "status": "accessed",
+          "lastVisitedUrl": "https://linear.app",
+          "lastVisitedAt": "2026-12-11T00:33:29.875Z"
+        }
+      ],
+      "windowId": null,
+      "tabId": null,
+      "createdAt": "2026-12-11T00:30:31.405Z",
+      "updatedAt": "2026-12-11T00:35:24.420Z",
+      "endedAt": "2026-12-11T00:35:24.420Z"
+    }
+  },
+  "extensionConfig": {
+    "version": 1,
+    "orientation": {
+      "defaultMode": "portrait",
+      "touchEmulation": true,
+      "resizeWindow": true,
+      "autoDetectPG": true,
+      "portraitSize": {
+        "width": 539,
+        "height": 993
+      },
+      "landscapeSize": {
+        "width": 1180,
+        "height": 760
+      }
+    },
+    "antipopup": {
+      "enabled": true,
+      "paused": false,
+      "pausedDomains": [],
+      "blockFrameworks": {
+        "vant": true,
+        "vue": true,
+        "ionic": true,
+        "genericOverlays": true
+      },
+      "preserveLegitimateModals": true,
+      "preserveGameIframes": true,
+      "showBlockedThumbnail": true,
+      "thumbnailDurationMs": 4500,
+      "domainRules": []
+    },
+    "floatingMenuPosition": {
+      "x": 591,
+      "y": 8
+    },
+    "panelVisible": false,
+    "updatedAt": "2026-12-11T00:34:32.546Z"
+  }
 }

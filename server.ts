@@ -1195,17 +1195,20 @@ app.get('/api/launch-capability.js', (_req, res) => {
 // GET /api/pwas - Unified endpoint for Hub frontend loading
 app.get('/api/pwas', (_req, res) => {
   try {
+    const db = getDb();
+    const activeMap = new Map<string, any>();
+
+    // 1. First add scanned desktop PWAs from disk
     const { items: consolidatedApps } = scanLocalPWAsWithStats();
     const pwaItems = convertParsedToPWAs(consolidatedApps);
-    const db = getDb();
-    const activeItems = pwaItems
+    pwaItems
       .filter((pwa) => !db.deletedIds.includes(pwa.id) && !isAndroidOrRedroidApp(pwa))
-      .map((pwa) => {
+      .forEach((pwa) => {
         const stored = findStoredState(pwa, db);
         if (stored) {
           const workingIcon = isPreservableIconUrl(stored.icon) ? stored.icon : pwa.icon;
           const mergedProfile = stored.profileDirectory || pwa.profileDirectory;
-          return {
+          activeMap.set(pwa.id, {
             ...pwa,
             name: stored.name || pwa.name,
             category: stored.category || pwa.category,
@@ -1223,19 +1226,61 @@ app.get('/api/pwas', (_req, res) => {
             accessLogs: Array.isArray(stored.accessLogs) ? stored.accessLogs : pwa.accessLogs,
             accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
             accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
-          };
+          });
+        } else {
+          activeMap.set(pwa.id, pwa);
         }
-        return pwa;
       });
 
+    // 2. Add any stored PWAs from db.pwas that are not yet in activeMap and not deleted
+    for (const [id, stored] of Object.entries(db.pwas || {})) {
+      if (db.deletedIds.includes(id) || !stored || isAndroidOrRedroidApp(stored as any)) continue;
+      if (!activeMap.has(id)) {
+        activeMap.set(id, {
+          id: stored.id || id,
+          name: stored.name || 'PWA',
+          category: stored.category || 'Geral',
+          group: stored.group || stored.category || 'Geral',
+          folderId: stored.folderId ?? null,
+          icon: stored.icon || `/api/icon?name=${encodeURIComponent(stored.name || 'PWA')}`,
+          url: stored.url || '',
+          profileDirectory: stored.profileDirectory || 'Default',
+          aliases: stored.aliases,
+          flags: stored.flags,
+          clonedFromId: stored.clonedFromId,
+          notes: stored.notes || '',
+          rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
+          pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
+          temperature: stored.temperature ?? null,
+          lastAccessedDate: stored.lastAccessedDate || null,
+          accessLogs: stored.accessLogs || [],
+          accessHistory: stored.accessHistory || [],
+          accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : 0,
+        });
+      }
+    }
+
+    const activeItems = Array.from(activeMap.values());
     const groupsSet = new Set<string>();
     activeItems.forEach((p) => groupsSet.add(p.group || p.category || 'Geral'));
+    if (groupsSet.size === 0) groupsSet.add('Geral');
     const groups = Array.from(groupsSet);
+
+    const profileSet = new Set<string>();
     const chromeProfilesRaw = getDiscoveredChromeProfiles();
-    const chromeProfiles = chromeProfilesRaw.map((p) => ({
-      name: p.displayName || p.directory,
-      directory: p.directory,
-    }));
+    chromeProfilesRaw.forEach((p) => profileSet.add(p.directory));
+    activeItems.forEach((p) => {
+      if (p.profileDirectory) profileSet.add(p.profileDirectory);
+    });
+    if (profileSet.size === 0) profileSet.add('Default');
+
+    const chromeProfiles = Array.from(profileSet).map((dir) => {
+      const match = chromeProfilesRaw.find((p) => p.directory === dir);
+      return {
+        name: match?.displayName || (dir === 'Default' ? 'Default (Principal)' : dir),
+        directory: dir,
+      };
+    });
 
     return res.json({
       success: true,
@@ -1247,6 +1292,486 @@ app.get('/api/pwas', (_req, res) => {
   } catch (err) {
     console.error('Erro em GET /api/pwas:', err);
     return res.status(500).json({ success: false, pwas: [], folders: [], groups: ['Geral'], chromeProfiles: [], error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas - Create new PWA
+app.post('/api/pwas', (req, res) => {
+  try {
+    const db = getDb();
+    const body = req.body || {};
+    const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Nova PWA';
+    const url = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : '';
+    if (!url) {
+      return res.status(400).json({ success: false, error: 'URL é obrigatória' });
+    }
+    const id = body.id || `pwa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const newPwa: ServerPWAState = {
+      id,
+      name,
+      url,
+      category: body.category || body.group || 'Geral',
+      group: body.group || body.category || 'Geral',
+      folderId: body.folderId ?? null,
+      icon: body.icon || `/api/icon?domain=${encodeURIComponent(new URL(url).hostname)}&name=${encodeURIComponent(name)}`,
+      profileDirectory: body.profileDirectory || 'Default',
+      notes: body.notes || '',
+      rating: typeof body.rating === 'number' ? body.rating : 0,
+      pinned: Boolean(body.pinned || (body.rating && body.rating > 0)),
+      temperature: body.temperature ?? null,
+      lastAccessedDate: body.lastAccessedDate || null,
+      accessLogs: [],
+      accessHistory: [],
+      accessCount: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    db.pwas[id] = newPwa;
+    saveServerDb(db);
+    broadcastHubEvent('pwa_created', { pwa: newPwa });
+    return res.json({ success: true, pwa: newPwa });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// DELETE /api/pwas/:id - Delete single PWA
+app.delete('/api/pwas/:id', (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ success: false, error: 'ID obrigatório' });
+    const db = getDb();
+    if (!db.deletedIds.includes(id)) {
+      db.deletedIds.push(id);
+    }
+    delete db.pwas[id];
+    saveServerDb(db);
+    broadcastHubEvent('pwa_deleted', { id });
+    return res.json({ success: true, deletedId: id });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/bulk-delete - Delete multiple PWAs
+app.post('/api/pwas/bulk-delete', (req, res) => {
+  try {
+    const { ids } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    ids.forEach((id: string) => {
+      if (id) {
+        if (!db.deletedIds.includes(id)) db.deletedIds.push(id);
+        delete db.pwas[id];
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_bulk_deleted', { ids });
+    return res.json({ success: true, count: ids.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/bulk-profile - Update profile for multiple PWAs
+app.post('/api/pwas/bulk-profile', (req, res) => {
+  try {
+    const { ids, profileDirectory } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    const prof = profileDirectory ? String(profileDirectory) : 'Default';
+    ids.forEach((id: string) => {
+      if (db.pwas[id]) {
+        db.pwas[id] = { ...db.pwas[id], profileDirectory: prof, updatedAt: new Date().toISOString() };
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_bulk_profile_updated', { ids, profileDirectory: prof });
+    return res.json({ success: true, count: ids.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/bulk-folder and /api/pwas/batch-folder
+app.post(['/api/pwas/bulk-folder', '/api/pwas/batch-folder'], (req, res) => {
+  try {
+    const { ids, folderId } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    const fid = folderId ? String(folderId) : null;
+    ids.forEach((id: string) => {
+      if (db.pwas[id]) {
+        db.pwas[id] = { ...db.pwas[id], folderId: fid, updatedAt: new Date().toISOString() };
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_bulk_folder_updated', { ids, folderId: fid });
+    return res.json({ success: true, count: ids.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/batch-status
+app.post('/api/pwas/batch-status', (req, res) => {
+  try {
+    const { ids, mode } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    const today = getTodayString();
+    const nowIso = new Date().toISOString();
+    ids.forEach((id: string) => {
+      if (db.pwas[id]) {
+        const item = db.pwas[id];
+        const isToday = item.lastAccessedDate && item.lastAccessedDate.startsWith(today);
+        if (mode === 'accessed' || (mode === 'toggle' && !isToday)) {
+          item.lastAccessedDate = nowIso;
+          item.accessCount = (item.accessCount || 0) + 1;
+          item.accessLogs = [nowIso, ...(item.accessLogs || [])].slice(0, 50);
+        } else if (mode === 'pending' || (mode === 'toggle' && isToday)) {
+          item.lastAccessedDate = null;
+        }
+        item.updatedAt = nowIso;
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_batch_status_updated', { ids, mode });
+    return res.json({ success: true, count: ids.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/batch-rating
+app.post('/api/pwas/batch-rating', (req, res) => {
+  try {
+    const { ids, rating } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    const r = typeof rating === 'number' ? Math.max(0, Math.min(5, Math.round(rating))) : 0;
+    ids.forEach((id: string) => {
+      if (db.pwas[id]) {
+        db.pwas[id] = { ...db.pwas[id], rating: r, pinned: r > 0, updatedAt: new Date().toISOString() };
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_batch_rating_updated', { ids, rating: r });
+    return res.json({ success: true, count: ids.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/batch-group
+app.post('/api/pwas/batch-group', (req, res) => {
+  try {
+    const { ids, group } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    const g = group ? String(group).trim() : 'Geral';
+    ids.forEach((id: string) => {
+      if (db.pwas[id]) {
+        db.pwas[id] = { ...db.pwas[id], group: g, category: g, updatedAt: new Date().toISOString() };
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_batch_group_updated', { ids, group: g });
+    return res.json({ success: true, count: ids.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/batch-update
+app.post('/api/pwas/batch-update', (req, res) => {
+  try {
+    const { ids, patch } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    ids.forEach((id: string) => {
+      if (db.pwas[id]) {
+        const item = db.pwas[id];
+        if (patch.group) {
+          item.group = String(patch.group).trim();
+          item.category = item.group;
+        }
+        if (patch.folderId !== undefined) {
+          item.folderId = patch.folderId ? String(patch.folderId) : null;
+        }
+        if (patch.profileDirectory !== undefined) {
+          item.profileDirectory = patch.profileDirectory ? String(patch.profileDirectory) : 'Default';
+        }
+        if (typeof patch.rating === 'number') {
+          item.rating = Math.max(0, Math.min(5, Math.round(patch.rating)));
+          item.pinned = item.rating > 0;
+        }
+        if (typeof patch.notes === 'string') {
+          item.notes = patch.notesMode === 'append' ? `${item.notes || ''}\n${patch.notes}`.trim() : patch.notes;
+        }
+        item.updatedAt = new Date().toISOString();
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_batch_updated', { ids });
+    return res.json({ success: true, count: ids.length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/mark-all-today
+app.post('/api/pwas/mark-all-today', (_req, res) => {
+  try {
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    Object.values(db.pwas || {}).forEach((item) => {
+      if (item && !db.deletedIds.includes(item.id)) {
+        item.lastAccessedDate = nowIso;
+        item.accessCount = (item.accessCount || 0) + 1;
+        item.accessLogs = [nowIso, ...(item.accessLogs || [])].slice(0, 50);
+        item.updatedAt = nowIso;
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_marked_all_today', {});
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/reset-today
+app.post('/api/pwas/reset-today', (_req, res) => {
+  try {
+    const db = getDb();
+    Object.values(db.pwas || {}).forEach((item) => {
+      if (item) {
+        item.lastAccessedDate = null;
+        item.updatedAt = new Date().toISOString();
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('pwas_reset_today', {});
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/refresh-icons
+app.post('/api/pwas/refresh-icons', (_req, res) => {
+  return res.json({ success: true });
+});
+
+// POST /api/pwas/clone
+app.post('/api/pwas/clone', (req, res) => {
+  try {
+    const { sourceId, profileDirectory, name } = req.body || {};
+    const db = getDb();
+    const source = db.pwas[sourceId];
+    if (!source) {
+      return res.status(404).json({ success: false, error: 'PWA de origem não encontrada' });
+    }
+    const clonedId = `pwa_clone_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const clonedPwa: ServerPWAState = {
+      ...source,
+      id: clonedId,
+      clonedFromId: sourceId,
+      name: name || `${source.name} (${profileDirectory || 'Perfil'})`,
+      profileDirectory: profileDirectory || 'Default',
+      lastAccessedDate: null,
+      accessLogs: [],
+      accessHistory: [],
+      accessCount: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    db.pwas[clonedId] = clonedPwa;
+    saveServerDb(db);
+    broadcastHubEvent('pwa_cloned', { pwa: clonedPwa });
+    return res.json({ success: true, pwa: clonedPwa });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/import
+app.post('/api/pwas/import', (req, res) => {
+  try {
+    const { items, mode } = req.body || {};
+    if (!Array.isArray(items)) {
+      return res.status(400).json({ success: false, error: 'Formato inválido' });
+    }
+    const db = getDb();
+    if (mode === 'replace') {
+      db.pwas = {};
+    }
+    items.forEach((p: any) => {
+      if (p && p.name && p.url) {
+        const id = p.id || `pwa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        db.pwas[id] = {
+          id,
+          name: p.name,
+          url: p.url,
+          category: p.category || p.group || 'Geral',
+          group: p.group || p.category || 'Geral',
+          folderId: p.folderId ?? null,
+          icon: p.icon || `/api/icon?domain=${encodeURIComponent(new URL(p.url).hostname)}&name=${encodeURIComponent(p.name)}`,
+          profileDirectory: p.profileDirectory || 'Default',
+          notes: p.notes || '',
+          rating: typeof p.rating === 'number' ? p.rating : 0,
+          pinned: Boolean(p.pinned || (p.rating && p.rating > 0)),
+          temperature: p.temperature ?? null,
+          lastAccessedDate: p.lastAccessedDate || null,
+          accessLogs: Array.isArray(p.accessLogs) ? p.accessLogs : [],
+          accessHistory: Array.isArray(p.accessHistory) ? p.accessHistory : [],
+          accessCount: typeof p.accessCount === 'number' ? p.accessCount : 0,
+          createdAt: p.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    });
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'import' });
+    return res.json({ success: true, count: Object.keys(db.pwas).length });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/clear
+app.post('/api/pwas/clear', (_req, res) => {
+  try {
+    const db = getDb();
+    db.pwas = {};
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'clear' });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/:id/launch - Launch single PWA
+app.post('/api/pwas/:id/launch', (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const db = getDb();
+    const item = db.pwas[id];
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'PWA não encontrada' });
+    }
+    const nowIso = new Date().toISOString();
+    item.lastAccessedDate = nowIso;
+    item.accessCount = (item.accessCount || 0) + 1;
+    item.accessLogs = [nowIso, ...(item.accessLogs || [])].slice(0, 50);
+    item.accessHistory = [
+      { timestamp: nowIso, source: 'hub' as const, profileDirectory: item.profileDirectory, visitedUrl: item.url },
+      ...(item.accessHistory || []),
+    ].slice(0, 50);
+    saveServerDb(db);
+    broadcastHubEvent('pwa_launched', { id, pwa: item });
+    return res.json({ success: true, launched: true, pwa: item });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// PATCH /api/folders/:id - Rename / update folder
+app.patch('/api/folders/:id', (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const { name, color } = req.body || {};
+    const db = getDb();
+    const folder = db.folders.find((f) => f.id === id);
+    if (!folder) return res.status(404).json({ success: false, error: 'Pasta não encontrada' });
+    if (name) folder.name = String(name).trim();
+    if (color) folder.color = String(color).trim();
+    saveServerDb(db);
+    broadcastHubEvent('folders_updated', { folders: db.folders });
+    return res.json({ success: true, folder, folders: db.folders });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// Aliases for work-session endpoints so both singular and plural work seamlessly
+app.get('/api/work-session', (_req, res) => {
+  const db = getDb();
+  const sessions = Object.values(db.workSessions || {}).filter((s) => s && s.status === 'active');
+  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return res.json({ success: true, session: sessions[0] || null });
+});
+
+app.post('/api/work-session/start', async (req, res) => {
+  try {
+    const db = getDb();
+    const { pwaIds } = req.body || {};
+    const selectedItems = (Array.isArray(pwaIds) ? pwaIds : [])
+      .map((id: string) => db.pwas[id])
+      .filter(Boolean) as unknown as PWAItem[];
+    const validation = validateSessionSingleProfile(selectedItems);
+    if (!validation.valid) {
+      return res.status(400).json({ success: false, error: validation.error, profilesFound: validation.profilesFound });
+    }
+    const session = createWorkSessionState(selectedItems, { profileOverride: validation.profileDirectory });
+    if (!db.workSessions) db.workSessions = {};
+    db.workSessions[session.id] = session;
+    saveServerDb(db);
+    broadcastHubEvent('work_session_started', { session });
+    return res.json({ success: true, session });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/work-session/navigate', (req, res) => {
+  try {
+    const db = getDb();
+    if (!db.workSessions) db.workSessions = {};
+    const active = Object.values(db.workSessions).find((s) => s && s.status === 'active');
+    if (!active) return res.status(404).json({ success: false, error: 'Nenhuma sessão ativa' });
+    const { action, targetIndex, index } = req.body || {};
+    const nav = navigateWorkSession(active, action || 'start', typeof targetIndex === 'number' ? targetIndex : index);
+    db.workSessions[active.id] = nav.session;
+    saveServerDb(db);
+    broadcastHubEvent('work_session_updated', { session: nav.session });
+    return res.json({ success: true, session: nav.session, targetItem: nav.targetItem, changed: nav.changed });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/work-session/end', (_req, res) => {
+  try {
+    const db = getDb();
+    if (!db.workSessions) db.workSessions = {};
+    const active = Object.values(db.workSessions).find((s) => s && s.status === 'active');
+    if (active) {
+      const ended = endWorkSessionState(active);
+      db.workSessions[active.id] = ended;
+      saveServerDb(db);
+      broadcastHubEvent('work_session_ended', { session: ended });
+      return res.json({ success: true, session: ended });
+    }
+    return res.json({ success: true, session: null });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
   }
 });
 

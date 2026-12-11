@@ -38,6 +38,7 @@ interface WorkSessionPageProps {
   availableProfiles: ChromeProfileOption[];
   onRefreshState: () => Promise<void>;
   onOpenExtensionControls: () => void;
+  onBackToHub?: () => void;
 }
 
 export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
@@ -48,6 +49,7 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
   availableProfiles,
   onRefreshState,
   onOpenExtensionControls,
+  onBackToHub,
 }) => {
   const [session, setSession] = useState<WorkSession | null>(null);
   const [loading, setLoading] = useState(true);
@@ -340,7 +342,13 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
         <div className="flex items-center gap-2.5 min-w-0">
           <a
             href="/"
-            className="inline-flex items-center gap-1.5 text-xs text-neutral-400 hover:text-white transition-colors whitespace-nowrap"
+            onClick={(e) => {
+              if (onBackToHub) {
+                e.preventDefault();
+                onBackToHub();
+              }
+            }}
+            className="inline-flex items-center gap-1.5 text-xs text-neutral-400 hover:text-white transition-colors whitespace-nowrap cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Hub</span>

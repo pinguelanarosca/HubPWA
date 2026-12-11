@@ -1,5 +1,13 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { PWAItem, PWAFolder, ViewDensity, StatusFilter, PWAStats, WorkSession } from './types/pwa';
+import {
+  PWAItem,
+  PWAFolder,
+  ViewDensity,
+  StatusFilter,
+  PWAStats,
+  WorkSession,
+  AccessTimeWindowFilter,
+} from './types/pwa';
 import { TopBar, TopBarActivityStatus } from './components/TopBar';
 import { ControlToolbar } from './components/ControlToolbar';
 import { BatchActionsBar } from './components/BatchActionsBar';
@@ -22,6 +30,9 @@ import { ClonePWAProfileModal } from './components/ClonePWAProfileModal';
 import { AccessHistoryModal } from './components/AccessHistoryModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { createDefaultExtensionConfig } from './utils/extensionConfigLogic';
+import { filterAndSortPWAs, buildChromeProfileFilterOptions, getTodayString } from './utils/pwaLogic';
+import { matchesAccessTimeWindow } from './utils/historyLogic';
+import { Play, ArrowRight, PowerOff, ExternalLink } from 'lucide-react';
 
 export default function App() {
   const [pwas, setPwas] = useState<PWAItem[]>([]);
@@ -39,12 +50,33 @@ export default function App() {
   const [viewDensity, setViewDensity] = useState<ViewDensity>('cards');
   const [chromeProfiles, setChromeProfiles] = useState<Array<{ name: string; directory: string }>>([]);
 
+  // Time Window filter
+  const [timeWindow, setTimeWindow] = useState<AccessTimeWindowFilter>({
+    enabled: false,
+    startTime: '00:00',
+    endTime: '23:59',
+    dayScope: 'today',
+  });
+
   // Selection for bulk actions & sequential nav
   const [selectedPwaIds, setSelectedPwaIds] = useState<Set<string>>(new Set());
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
 
   // Work Session & Sequential Navigation
   const [activeSession, setActiveSession] = useState<WorkSession | null>(null);
+  const [showWorkPage, setShowWorkPage] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const p = new URLSearchParams(window.location.search);
+      return Boolean(p.get('workSession'));
+    }
+    return false;
+  });
+  const [urlSessionId, setUrlSessionId] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('workSession');
+    }
+    return null;
+  });
 
   // Modals
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -66,7 +98,7 @@ export default function App() {
     isRunningScript: false,
   });
 
-  const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const todayStr = useMemo(() => getTodayString(), []);
 
   // Fetch initial data
   const loadData = useCallback(async () => {
@@ -125,44 +157,30 @@ export default function App() {
     };
   }, [pwas, todayStr]);
 
-  // Filtered PWAs
+  // Filtered PWAs using domain filter logic
   const filteredPwas = useMemo(() => {
-    return pwas.filter((p) => {
-      // Search query
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchName = p.name.toLowerCase().includes(q);
-        const matchUrl = p.url.toLowerCase().includes(q);
-        const matchCat = p.category.toLowerCase().includes(q);
-        const matchNotes = p.notes && p.notes.toLowerCase().includes(q);
-        if (!matchName && !matchUrl && !matchCat && !matchNotes) return false;
-      }
-      // Status filter
-      const isAccessedToday =
-        (p.lastAccessedDate && p.lastAccessedDate.startsWith(todayStr)) ||
-        (p.accessLogs && p.accessLogs.some((l) => l.startsWith(todayStr))) ||
-        (p.accessHistory && p.accessHistory.some((h) => h.timestamp.startsWith(todayStr)));
-      if (statusFilter === 'accessed' && !isAccessedToday) return false;
-      if (statusFilter === 'pending' && isAccessedToday) return false;
-
-      // Chrome Profile filter
-      if (selectedProfile !== 'all') {
-        if ((p.profileDirectory || '') !== selectedProfile) return false;
-      }
-
-      // Group filter
-      if (selectedGroup !== 'all') {
-        if ((p.group || 'Geral') !== selectedGroup) return false;
-      }
-
-      // Folder filter
-      if (selectedFolderId !== null) {
-        if ((p.folderId || null) !== selectedFolderId) return false;
-      }
-
-      return true;
+    return filterAndSortPWAs(pwas, {
+      search: searchQuery,
+      group: selectedGroup,
+      folderFilter: selectedFolderId || 'all',
+      statusFilter,
+      profileFilter: selectedProfile,
+      timeWindow: timeWindow.enabled ? timeWindow : null,
+      sortBy: 'pinned',
+      todayStr,
     });
-  }, [pwas, searchQuery, statusFilter, selectedProfile, selectedGroup, selectedFolderId, todayStr]);
+  }, [pwas, searchQuery, selectedGroup, selectedFolderId, statusFilter, selectedProfile, timeWindow, todayStr]);
+
+  // Match count for time window
+  const timeWindowMatchCount = useMemo(() => {
+    if (!timeWindow.enabled) return 0;
+    return pwas.filter((p) => matchesAccessTimeWindow(p, timeWindow, todayStr)).length;
+  }, [pwas, timeWindow, todayStr]);
+
+  // Chrome profile filter summary options
+  const profileSummary = useMemo(() => {
+    return buildChromeProfileFilterOptions(pwas, chromeProfiles);
+  }, [pwas, chromeProfiles]);
 
   // Selection handlers
   const handleToggleSelectPwa = useCallback((id: string, shiftKey: boolean = false) => {
@@ -241,14 +259,18 @@ export default function App() {
     }
     try {
       setActivityStatus((s) => ({ ...s, isExecuting: true, executingLabel: 'Iniciando sessão de trabalho...' }));
-      const res = await fetch('/api/work-session/start', {
+      const res = await fetch('/api/work-sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pwaIds: targetIds }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const data = await res.json();
+      if (res.ok && data.session) {
         setActiveSession(data.session);
+        setUrlSessionId(data.session.id);
+        setShowWorkPage(true);
+      } else {
+        alert(data.error || 'Falha ao iniciar a sessão de trabalho.');
       }
     } catch (e) {
       console.error(e);
@@ -281,10 +303,35 @@ export default function App() {
     month: 'short',
   }), []);
 
+  // If in dedicated Work Session view mode
+  if (showWorkPage && (urlSessionId || (activeSession && activeSession.status === 'active'))) {
+    const targetSessionId = urlSessionId || activeSession?.id || '';
+    return (
+      <ErrorBoundary>
+        <WorkSessionPage
+          sessionId={targetSessionId}
+          items={pwas}
+          folders={folders}
+          existingGroups={groups}
+          availableProfiles={chromeProfiles}
+          onRefreshState={loadData}
+          onOpenExtensionControls={() => setIsExtensionModalOpen(true)}
+          onBackToHub={() => setShowWorkPage(false)}
+        />
+        {isExtensionModalOpen && (
+          <ExtensionControlsModal
+            isOpen={isExtensionModalOpen}
+            onClose={() => setIsExtensionModalOpen(false)}
+          />
+        )}
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <div className="min-h-screen bg-[#090a0f] text-slate-100 flex flex-col font-sans select-none">
-        {/* TopBar */}
+        {/* TopBar: linha 1 */}
         <TopBar
           stats={stats}
           todayDisplay={todayDisplay}
@@ -338,7 +385,7 @@ export default function App() {
           activityStatus={activityStatus}
         />
 
-        {/* ControlToolbar */}
+        {/* ControlToolbar: linha 2 (filtros, perfil, janela, modos, seleção, em massa) + linha 3 (pastas) + linha 4 (grupos) */}
         <ControlToolbar
           search={searchQuery}
           onSearchChange={setSearchQuery}
@@ -355,63 +402,80 @@ export default function App() {
           onStatusFilterChange={setStatusFilter}
           profileFilter={selectedProfile}
           onProfileFilterChange={setSelectedProfile}
+          profileSummary={profileSummary}
           availableProfiles={chromeProfiles}
+          timeWindow={timeWindow}
+          onTimeWindowChange={setTimeWindow}
+          timeWindowMatchCount={timeWindowMatchCount}
           density={viewDensity}
           onDensityChange={setViewDensity}
           totalCount={stats.total}
           pendingCount={stats.pendingTodayCount}
           accessedCount={stats.accessedTodayCount}
-          onStartWorkSession={handleStartWorkSession}
+          selectedCount={selectedPwaIds.size}
+          selectableCount={filteredPwas.length}
+          allSelected={selectedPwaIds.size === filteredPwas.length && filteredPwas.length > 0}
+          onToggleSelectAll={handleSelectAll}
+          onDeselectAll={() => setSelectedPwaIds(new Set())}
+          onBulkSetRating={async (rating) => {
+            await fetch('/api/pwas/batch-rating', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ids: Array.from(selectedPwaIds), rating }),
+            });
+            loadData();
+          }}
+          onBulkSetStatus={async (mode) => {
+            await fetch('/api/pwas/batch-status', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ids: Array.from(selectedPwaIds), mode }),
+            });
+            loadData();
+          }}
+          onBulkSetProfile={handleBulkProfileChange}
+          onBulkOpenEdit={() => setIsBatchEditOpen(true)}
+          onBulkDelete={handleBulkDelete}
+          onStartWorkSession={() => handleStartWorkSession(true)}
         />
 
-        {/* BatchActionsBar */}
-        {selectedPwaIds.size > 0 && (
-          <BatchActionsBar
-            selectedCount={selectedPwaIds.size}
-            totalCount={filteredPwas.length}
-            allSelected={selectedPwaIds.size === filteredPwas.length && filteredPwas.length > 0}
-            onToggleSelectAll={handleSelectAll}
-            onDeselectAll={() => setSelectedPwaIds(new Set())}
-            onBatchSetStatus={async (mode) => {
-              await fetch('/api/pwas/batch-status', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ids: Array.from(selectedPwaIds), mode }),
-              });
-              loadData();
-            }}
-            onBatchSetRating={async (rating) => {
-              await fetch('/api/pwas/batch-rating', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ids: Array.from(selectedPwaIds), rating }),
-              });
-              loadData();
-            }}
-            onBatchEdit={() => setIsBatchEditOpen(true)}
-            onBatchDelete={handleBulkDelete}
-            onBatchAssignGroup={async (groupName) => {
-              await fetch('/api/pwas/batch-group', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ids: Array.from(selectedPwaIds), group: groupName }),
-              });
-              loadData();
-            }}
-            onBatchAssignFolder={async (folderId) => {
-              await fetch('/api/pwas/batch-folder', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ids: Array.from(selectedPwaIds), folderId }),
-              });
-              loadData();
-            }}
-            onBatchSetProfile={handleBulkProfileChange}
-            onStartWorkSession={() => handleStartWorkSession(true)}
-            existingGroups={groups}
-            folders={folders}
-            availableProfiles={chromeProfiles}
-          />
+        {/* Active Work Session notification banner when session exists in background */}
+        {activeSession && activeSession.status === 'active' && (
+          <div
+            data-testid="active-session-banner"
+            className="mx-4 mt-2 px-3 py-2 rounded-lg bg-emerald-950/40 border border-emerald-500/30 flex items-center justify-between text-xs text-neutral-200"
+          >
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="font-semibold text-emerald-300">Sessão de Trabalho Ativa:</span>
+              <span className="text-neutral-300">
+                Perfil <strong className="text-white">{activeSession.profileDirectory}</strong> •{' '}
+                {activeSession.items.filter((i) => i.status === 'accessed').length} de {activeSession.items.length} acessadas
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowWorkPage(true)}
+                className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-bold transition-colors cursor-pointer inline-flex items-center gap-1"
+              >
+                <span>Abrir Página de Trabalho</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/end`, { method: 'POST' });
+                  setActiveSession(null);
+                  loadData();
+                }}
+                className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 transition-colors cursor-pointer inline-flex items-center gap-1"
+              >
+                <PowerOff className="w-3 h-3" />
+                <span>Encerrar</span>
+              </button>
+            </div>
+          </div>
         )}
 
         {/* Main Content Area */}
@@ -670,20 +734,7 @@ export default function App() {
           )}
         </main>
 
-        {/* Work Session View Page */}
-        {activeSession && activeSession.status === 'active' && (
-          <WorkSessionPage
-            sessionId={activeSession.id}
-            items={pwas}
-            folders={folders}
-            existingGroups={groups}
-            availableProfiles={chromeProfiles}
-            onRefreshState={loadData}
-            onOpenExtensionControls={() => setIsExtensionModalOpen(true)}
-          />
-        )}
-
-        {/* Floating Work Menu */}
+        {/* Floating Work Menu on main Hub if session is active */}
         {activeSession && activeSession.status === 'active' && (
           <FloatingWorkMenu
             session={activeSession}
@@ -693,7 +744,7 @@ export default function App() {
             availableProfiles={chromeProfiles}
             extensionConfig={createDefaultExtensionConfig()}
             onNavigate={async (action) => {
-              await fetch('/api/work-session/navigate', {
+              await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/navigate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action }),
@@ -701,7 +752,7 @@ export default function App() {
               loadData();
             }}
             onEndSession={async () => {
-              await fetch('/api/work-session/end', { method: 'POST' });
+              await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/end`, { method: 'POST' });
               setActiveSession(null);
               loadData();
             }}
