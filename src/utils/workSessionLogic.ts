@@ -116,6 +116,8 @@ export interface WorkSessionNavigationResult {
   session: WorkSession;
   targetItem: WorkSessionItem | null;
   changed: boolean;
+  boundary?: 'start' | 'end' | null;
+  boundaryMessage?: string;
 }
 
 /**
@@ -129,7 +131,7 @@ export function navigateWorkSession(
   now: Date = new Date()
 ): WorkSessionNavigationResult {
   if (!session || session.status === 'ended' || session.items.length === 0) {
-    return { session, targetItem: null, changed: false };
+    return { session, targetItem: null, changed: false, boundary: null };
   }
 
   const iso = now.toISOString();
@@ -145,10 +147,13 @@ export function navigateWorkSession(
       session: updated,
       targetItem: session.currentIndex >= 0 && session.currentIndex < total ? session.items[session.currentIndex] : null,
       changed: session.viewMode !== 'list',
+      boundary: null,
     };
   }
 
   let nextIndex = session.currentIndex;
+  let boundary: 'start' | 'end' | null = null;
+  let boundaryMessage: string | undefined;
 
   if (action === 'start') {
     if (typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < total) {
@@ -162,7 +167,7 @@ export function navigateWorkSession(
     if (typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < total) {
       nextIndex = index;
     } else {
-      return { session, targetItem: null, changed: false };
+      return { session, targetItem: null, changed: false, boundary: null };
     }
   } else if (action === 'next') {
     if (session.currentIndex < 0) {
@@ -171,6 +176,10 @@ export function navigateWorkSession(
       nextIndex = session.currentIndex + 1;
     } else {
       nextIndex = total - 1;
+      if (session.viewMode === 'navigating') {
+        boundary = 'end';
+        boundaryMessage = 'Fim da lista. Use Anterior ou Listagem.';
+      }
     }
   } else if (action === 'prev') {
     if (session.currentIndex < 0) {
@@ -179,6 +188,10 @@ export function navigateWorkSession(
       nextIndex = session.currentIndex - 1;
     } else {
       nextIndex = 0;
+      if (session.viewMode === 'navigating') {
+        boundary = 'start';
+        boundaryMessage = 'Você já está no início da lista.';
+      }
     }
   }
 
@@ -194,6 +207,8 @@ export function navigateWorkSession(
     session: updated,
     targetItem,
     changed: nextIndex !== session.currentIndex || session.viewMode !== 'navigating',
+    boundary,
+    boundaryMessage,
   };
 }
 
@@ -226,16 +241,16 @@ export function recordWorkSessionNavigation(
   let targetIdx = -1;
   if (payload.pwaId) {
     targetIdx = session.items.findIndex((it) => it.pwaId === payload.pwaId);
-  }
-  if (
-    targetIdx === -1 &&
+    if (targetIdx === -1) {
+      return { session, matchedItem: null, shouldMarkAccessed: false };
+    }
+  } else if (
     typeof payload.index === 'number' &&
     payload.index >= 0 &&
     payload.index < session.items.length
   ) {
     targetIdx = payload.index;
-  }
-  if (targetIdx === -1 && session.currentIndex >= 0 && session.currentIndex < session.items.length) {
+  } else if (session.currentIndex >= 0 && session.currentIndex < session.items.length) {
     targetIdx = session.currentIndex;
   }
 

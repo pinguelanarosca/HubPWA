@@ -321,3 +321,117 @@ test('Integration: WorkSession ?includeMeta=1 bundle and navToken idempotency pr
   assert.equal(okReplayData.deduped, true);
   assert.equal(okReplayData.item.accessCount, 1);
 });
+
+test('Integration: same-URL PWAs across different profiles remain strictly isolated and /navigate reports queue boundaries', async () => {
+  const sharedUrl = 'https://shared-casino.example.com/lobby';
+  const seedItems = [
+    {
+      id: 'shared_p2',
+      name: 'Shared Casino P2',
+      url: sharedUrl,
+      category: 'Jogos',
+      group: 'Jogos',
+      notes: '',
+      profileDirectory: 'Profile 2',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'shared_p5',
+      name: 'Shared Casino P5',
+      url: sharedUrl,
+      category: 'Jogos',
+      group: 'Jogos',
+      notes: '',
+      profileDirectory: 'Profile 5',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const seedRes = await fetch(`${baseUrl}/api/pwas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: seedItems }),
+  });
+  assert.equal(seedRes.status, 200);
+
+  const wsRes = await fetch(`${baseUrl}/api/work-sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pwaIds: ['shared_p5'], openWindow: false }),
+  });
+  assert.equal(wsRes.status, 200);
+  const { session } = await wsRes.json();
+
+  // Start item 0, then test prev boundary ('start') and next boundary ('end')
+  await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/navigate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'start' }),
+  });
+  const prevBound = await (
+    await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/navigate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'prev' }),
+    })
+  ).json();
+  assert.equal(prevBound.changed, false);
+  assert.equal(prevBound.boundary, 'start');
+  assert.ok(prevBound.boundaryMessage);
+
+  const nextBound = await (
+    await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/navigate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'next' }),
+    })
+  ).json();
+  assert.equal(nextBound.changed, false);
+  assert.equal(nextBound.boundary, 'end');
+  assert.ok(nextBound.boundaryMessage);
+
+  // Mismatched profileDirectory must return 409 and leave state untouched
+  const wrongProfRes = await fetch(
+    `${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/record-navigation`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pwaId: 'shared_p5',
+        profileDirectory: 'Profile 2',
+        ok: true,
+        finalUrl: sharedUrl,
+      }),
+    }
+  );
+  assert.equal(wrongProfRes.status, 409);
+
+  // Matching profileDirectory updates ONLY shared_p5, never shared_p2
+  const okRes = await fetch(
+    `${baseUrl}/api/work-sessions/${encodeURIComponent(session.id)}/record-navigation`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pwaId: 'shared_p5',
+        profileDirectory: 'Profile 5',
+        navToken: 'tok_shared_p5',
+        ok: true,
+        finalUrl: sharedUrl,
+      }),
+    }
+  );
+  assert.equal(okRes.status, 200);
+
+  const allPwas = await (await fetch(`${baseUrl}/api/pwas`)).json();
+  const p2 = allPwas.pwas.find((p: { id: string }) => p.id === 'shared_p2');
+  const p5 = allPwas.pwas.find((p: { id: string }) => p.id === 'shared_p5');
+  assert.equal(p5.accessCount, 1);
+  assert.ok(p5.lastAccessedDate);
+  assert.equal(p2.accessCount, 0);
+  assert.equal(p2.lastAccessedDate, null);
+});

@@ -60,6 +60,7 @@ import {
   endWorkSessionState,
   navigateWorkSession,
   recordWorkSessionNavigation,
+  resolveItemProfileDirectory,
   syncItemEditsIntoSession,
   validateSessionSingleProfile,
 } from './src/utils/workSessionLogic.ts';
@@ -4126,6 +4127,8 @@ app.post('/api/work-sessions/:id/navigate', (req, res) => {
     session: nav.session,
     targetItem: nav.targetItem,
     changed: nav.changed,
+    boundary: nav.boundary || null,
+    boundaryMessage: nav.boundaryMessage || null,
   });
 });
 
@@ -4137,7 +4140,18 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
     return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
   }
 
-  const { pwaId, index, ok, finalUrl, errorMessage, navToken } = req.body || {};
+  const { pwaId, index, ok, finalUrl, errorMessage, navToken, profileDirectory } = req.body || {};
+  if (typeof profileDirectory === 'string' && profileDirectory.trim()) {
+    const reqProf = resolveItemProfileDirectory({ profileDirectory });
+    const sessionProf = resolveItemProfileDirectory({ profileDirectory: existing.profileDirectory });
+    if (reqProf.toLowerCase() !== sessionProf.toLowerCase()) {
+      return res.status(409).json({
+        success: false,
+        error: `Perfil incompatível com a sessão ativa (${sessionProf}).`,
+      });
+    }
+  }
+
   const cleanNavToken = typeof navToken === 'string' && navToken.trim() ? navToken.trim() : undefined;
   if (cleanNavToken && existing.lastRecordedNavToken === cleanNavToken) {
     const matchedExisting =
@@ -4164,6 +4178,13 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
     errorMessage: typeof errorMessage === 'string' ? errorMessage : undefined,
     now,
   });
+  if (!recorded.matchedItem) {
+    return res.status(404).json({
+      success: false,
+      error: 'PWA informada não pertence a esta sessão.',
+    });
+  }
+
   db.workSessions![id] = {
     ...recorded.session,
     ...(cleanNavToken ? { lastRecordedNavToken: cleanNavToken } : {}),

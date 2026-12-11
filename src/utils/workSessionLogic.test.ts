@@ -180,9 +180,29 @@ test('WorkSession failure preserves lastError without marking accessed and ended
   ws = navigateWorkSession(ws, 'start').session;
   assert.equal(ws.currentIndex, 0);
 
-  // prev at 0 stays at 0
+  // prev at 0 stays at 0 and reports start boundary
   const prevAtZero = navigateWorkSession(ws, 'prev');
   assert.equal(prevAtZero.session.currentIndex, 0);
+  assert.equal(prevAtZero.changed, false);
+  assert.equal(prevAtZero.boundary, 'start');
+  assert.ok(prevAtZero.boundaryMessage);
+
+  // advancing to end then calling next reports end boundary
+  const atLast = navigateWorkSession(prevAtZero.session, 'next').session;
+  const nextAtEnd = navigateWorkSession(atLast, 'next');
+  assert.equal(nextAtEnd.session.currentIndex, 1);
+  assert.equal(nextAtEnd.changed, false);
+  assert.equal(nextAtEnd.boundary, 'end');
+  assert.ok(nextAtEnd.boundaryMessage);
+
+  // mismatched pwaId must NEVER fall back to index and alter another PWA
+  const foreignRec = recordWorkSessionNavigation(atLast, {
+    pwaId: 'foreign_other_profile_pwa',
+    index: 0,
+    ok: true,
+  });
+  assert.equal(foreignRec.matchedItem, null);
+  assert.equal(foreignRec.shouldMarkAccessed, false);
 
   const failed = recordWorkSessionNavigation(prevAtZero.session, {
     pwaId: 'p1',
