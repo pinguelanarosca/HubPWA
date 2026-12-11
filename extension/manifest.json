@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "HubPWA Helper (Navegação, Orientação & Antipopup)",
+  "version": "1.0.0",
+  "description": "Extensão auxiliar unificada do HubPWA: navegação sequencial em aba única, registro automático de acessos, orientação de tela com detecção PG, antipopup seletivo e menu flutuante persistente.",
+  "permissions": [
+    "tabs",
+    "webNavigation",
+    "windows",
+    "storage",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": [
+        "src/orientationCore.js",
+        "src/antipopupCore.js",
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "commands": {
+    "hubpwa-next-url": {
+      "suggested_key": {
+        "default": "Alt+Shift+Right"
+      },
+      "description": "Avançar para a próxima URL na fila do HubPWA"
+    },
+    "hubpwa-prev-url": {
+      "suggested_key": {
+        "default": "Alt+Shift+Left"
+      },
+      "description": "Voltar para a URL anterior na fila do HubPWA"
+    },
+    "hubpwa-toggle-panel": {
+      "suggested_key": {
+        "default": "Alt+Shift+O"
+      },
+      "description": "Mostrar ou ocultar painel de Orientação e Antipopup"
+    }
+  }
+}

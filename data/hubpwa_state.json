@@ -1,6 +1,155 @@
 {
   "version": 1,
-  "pwas": {},
-  "folders": [],
+  "pwas": {
+    "pwa-1": {
+      "id": "pwa-1",
+      "name": "GitHub",
+      "category": "Geral",
+      "group": "Geral",
+      "folderId": "f-dev",
+      "icon": "/api/icon?domain=github.com&name=GitHub",
+      "url": "https://github.com",
+      "profileDirectory": "Default",
+      "notes": "",
+      "rating": 5,
+      "pinned": true,
+      "lastAccessedDate": "2026-12-10T10:15:00.000Z",
+      "accessLogs": [
+        "2026-12-10T10:15:00.000Z"
+      ],
+      "accessHistory": [
+        {
+          "timestamp": "2026-12-10T10:15:00.000Z",
+          "source": "hub",
+          "profileDirectory": "Default"
+        }
+      ],
+      "accessCount": 12,
+      "updatedAt": "2026-12-10T23:14:20.550Z"
+    },
+    "pwa-2": {
+      "id": "pwa-2",
+      "name": "Linear",
+      "category": "Trabalho",
+      "group": "Trabalho",
+      "folderId": "f-ops",
+      "icon": "/api/icon?domain=linear.app&name=Linear",
+      "url": "https://linear.app",
+      "profileDirectory": "Profile 1",
+      "notes": "",
+      "rating": 4,
+      "pinned": true,
+      "lastAccessedDate": null,
+      "accessCount": 4,
+      "updatedAt": "2026-12-10T23:14:20.550Z"
+    },
+    "pwa-3": {
+      "id": "pwa-3",
+      "name": "Notion",
+      "category": "Produtividade",
+      "group": "Produtividade",
+      "folderId": "f-ops",
+      "icon": "/api/icon?domain=notion.so&name=Notion",
+      "url": "https://notion.so",
+      "profileDirectory": "Profile 1",
+      "notes": "",
+      "rating": 5,
+      "pinned": true,
+      "lastAccessedDate": "2026-12-10T10:15:00.000Z",
+      "accessLogs": [
+        "2026-12-10T10:15:00.000Z"
+      ],
+      "accessHistory": [
+        {
+          "timestamp": "2026-12-10T10:15:00.000Z",
+          "source": "hub",
+          "profileDirectory": "Profile 1"
+        }
+      ],
+      "accessCount": 8,
+      "updatedAt": "2026-12-10T23:14:20.550Z"
+    },
+    "pwa-4": {
+      "id": "pwa-4",
+      "name": "Stripe Dashboard",
+      "category": "Financeiro",
+      "group": "Financeiro",
+      "folderId": "f-fin",
+      "icon": "/api/icon?domain=dashboard.stripe.com&name=Stripe%20Dashboard",
+      "url": "https://dashboard.stripe.com",
+      "profileDirectory": "Profile 2",
+      "notes": "",
+      "rating": 3,
+      "pinned": true,
+      "lastAccessedDate": null,
+      "accessCount": 2,
+      "updatedAt": "2026-12-10T23:14:20.550Z"
+    },
+    "pwa-5": {
+      "id": "pwa-5",
+      "name": "Vercel",
+      "category": "Desenvolvimento",
+      "group": "Desenvolvimento",
+      "folderId": "f-dev",
+      "icon": "/api/icon?domain=vercel.com&name=Vercel",
+      "url": "https://vercel.com",
+      "profileDirectory": "Default",
+      "notes": "",
+      "rating": 4,
+      "pinned": true,
+      "lastAccessedDate": null,
+      "accessCount": 6,
+      "updatedAt": "2026-12-10T23:14:20.550Z"
+    },
+    "pwa-6": {
+      "id": "pwa-6",
+      "name": "Gmail",
+      "category": "Comunicação",
+      "group": "Comunicação",
+      "folderId": null,
+      "icon": "/api/icon?domain=mail.google.com&name=Gmail",
+      "url": "https://mail.google.com",
+      "profileDirectory": "Default",
+      "notes": "",
+      "rating": 5,
+      "pinned": true,
+      "lastAccessedDate": "2026-12-10T10:15:00.000Z",
+      "accessLogs": [
+        "2026-12-10T10:15:00.000Z"
+      ],
+      "accessHistory": [
+        {
+          "timestamp": "2026-12-10T10:15:00.000Z",
+          "source": "hub",
+          "profileDirectory": "Default"
+        }
+      ],
+      "accessCount": 20,
+      "updatedAt": "2026-12-10T23:14:20.550Z"
+    }
+  },
+  "folders": [
+    {
+      "id": "f-ops",
+      "name": "Operação Diária",
+      "color": "emerald",
+      "parentId": null,
+      "createdAt": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": "f-fin",
+      "name": "Financeiro",
+      "color": "amber",
+      "parentId": null,
+      "createdAt": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": "f-dev",
+      "name": "Infra & Código",
+      "color": "sky",
+      "parentId": null,
+      "createdAt": "2026-01-01T00:00:00Z"
+    }
+  ],
   "deletedIds": []
 }

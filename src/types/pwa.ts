@@ -34,6 +34,8 @@ export interface AccessHistoryEntry {
   title?: string;
 }
 
+export type PWATemperature = 'hot' | 'warm' | 'cold';
+
 export interface AccessTimeWindowFilter {
   enabled: boolean;
   startTime: string; // HH:mm
@@ -56,6 +58,7 @@ export interface PWAItem {
   accessCount: number;
   pinned?: boolean;
   rating?: number; // 0 to 5 stars (0 = sem estrelas, 1 a 5)
+  temperature?: PWATemperature | null; // 'hot' | 'warm' | 'cold' | null
   flags?: PWAFlags;
   clonedFromId?: string;
   createdAt: string;
@@ -112,4 +115,80 @@ export interface PWAStats {
   accessedTodayCount: number;
   pendingTodayCount: number;
   completionPercentage: number;
+}
+
+export type WorkSessionViewMode = 'list' | 'navigating';
+
+export type WorkSessionItemStatus = 'pending' | 'accessed' | 'failed';
+
+export interface WorkSessionItem {
+  pwaId: string;
+  name: string;
+  url: string;
+  icon?: string;
+  profileDirectory: string;
+  status: WorkSessionItemStatus;
+  lastVisitedUrl?: string;
+  lastVisitedAt?: string;
+  lastError?: string;
+}
+
+export interface WorkSession {
+  id: string;
+  profileDirectory: string;
+  status: 'active' | 'ended';
+  viewMode: WorkSessionViewMode;
+  currentIndex: number; // -1 when not started yet, 0..items.length-1 during session
+  items: WorkSessionItem[];
+  windowId?: number | null;
+  tabId?: number | null;
+  createdAt: string;
+  updatedAt: string;
+  endedAt?: string | null;
+}
+
+export type OrientationMode = 'normal' | 'portrait' | 'landscape';
+
+export interface OrientationConfig {
+  defaultMode: OrientationMode;
+  touchEmulation: boolean;
+  resizeWindow: boolean;
+  autoDetectPG: boolean;
+  portraitSize: { width: number; height: number };
+  landscapeSize: { width: number; height: number };
+}
+
+export interface AntiPopupDomainRule {
+  id: string;
+  domain: string;
+  selector: string;
+  label?: string;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface AntiPopupConfig {
+  enabled: boolean;
+  paused: boolean;
+  pausedDomains: string[];
+  blockFrameworks: {
+    vant: boolean;
+    vue: boolean;
+    ionic: boolean;
+    genericOverlays: boolean;
+  };
+  preserveLegitimateModals: boolean;
+  preserveGameIframes: boolean;
+  showBlockedThumbnail: boolean;
+  thumbnailDurationMs: number;
+  domainRules: AntiPopupDomainRule[];
+}
+
+export interface ExtensionConfig {
+  version: number;
+  orientation: OrientationConfig;
+  antipopup: AntiPopupConfig;
+  floatingMenuPosition: { x: number; y: number };
+  panelVisible: boolean;
+  updatedAt: string;
 }

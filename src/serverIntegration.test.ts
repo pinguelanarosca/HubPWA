@@ -1,0 +1,211 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import { AddressInfo } from 'node:net';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hubpwa-int-'));
+const tmpStateFile = path.join(tmpDir, 'hubpwa_state.json');
+
+process.env.HUBPWA_NO_LISTEN = '1';
+process.env.HUBPWA_STATE_FILE = tmpStateFile;
+
+const { app } = await import('../server');
+
+let server: ReturnType<typeof app.listen>;
+let baseUrl = '';
+
+test.before(async () => {
+  await new Promise<void>((resolve) => {
+    server = app.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo;
+      baseUrl = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    });
+  });
+});
+
+test.after(async () => {
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+  });
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('Integration: WorkSession lifecycle, access recording (ok vs fail), PATCH live sync, ExtensionConfig & SSE', async () => {
+  const testItems = [
+    {
+      id: 'int_pwa_1',
+      name: 'Cassino A',
+      url: 'https://cassinoa.example.com',
+      category: 'Jogos',
+      group: 'Jogos',
+      notes: '',
+      profileDirectory: 'Profile 5',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'int_pwa_2',
+      name: 'Cassino B',
+      url: 'https://cassinob.example.com',
+      category: 'Jogos',
+      group: 'Jogos',
+      notes: '',
+      profileDirectory: 'Profile 5',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'int_pwa_other_prof',
+      name: 'Cassino Outro Perfil',
+      url: 'https://other.example.com',
+      category: 'Jogos',
+      group: 'Jogos',
+      notes: '',
+      profileDirectory: 'Profile 2',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  // 1. Seed initial state
+  const stateRes = await fetch(`${baseUrl}/api/pwas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: testItems }),
+  });
+  assert.equal(stateRes.status, 200);
+
+  // 2. Mixed-profile work session MUST be rejected (single-profile enforcement)
+  const badWsRes = await fetch(`${baseUrl}/api/work-sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pwaIds: ['int_pwa_1', 'int_pwa_other_prof'], openWindow: false }),
+  });
+  assert.equal(badWsRes.status, 400);
+
+  // 3. Connect SSE listener to verify live broadcast events
+  const sseController = new AbortController();
+  const sseEvents: string[] = [];
+  const sseFetch = fetch(`${baseUrl}/api/events`, { signal: sseController.signal }).then(async (res) => {
+    const reader = res.body?.getReader();
+    if (!reader) return;
+    const decoder = new TextDecoder();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseEvents.push(decoder.decode(value));
+      if (sseEvents.join('').includes('pwa_updated')) break;
+    }
+  }).catch(() => {});
+
+  // 4. Create valid single-profile WorkSession
+  const wsRes = await fetch(`${baseUrl}/api/work-sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pwaIds: ['int_pwa_1', 'int_pwa_2'], openWindow: false }),
+  });
+  assert.equal(wsRes.status, 200);
+  const wsData = await wsRes.json();
+  assert.equal(wsData.session.profileDirectory, 'Profile 5');
+  assert.equal(wsData.session.items.length, 2);
+
+  const sessionId = wsData.session.id;
+
+  // 5. Navigate to index 1 (start from any PWA in list)
+  const navRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/navigate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'jump', index: 1 }),
+  });
+  assert.equal(navRes.status, 200);
+  const navData = await navRes.json();
+  assert.equal(navData.session.currentIndex, 1);
+  assert.equal(navData.session.viewMode, 'navigating');
+
+  // 6. Failed navigation must NOT mark PWA as accessed
+  const failRecRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/record-navigation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pwaId: 'int_pwa_2', ok: false, errorMessage: 'ERR_CONNECTION_TIMED_OUT' }),
+  });
+  assert.equal(failRecRes.status, 200);
+  const failRecData = await failRecRes.json();
+  assert.equal(failRecData.markedAccessed, false);
+
+  // 7. Effective navigation with redirect marks PWA accessed with timestamp & preserves identity/profile
+  const okRecRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/record-navigation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pwaId: 'int_pwa_2',
+      ok: true,
+      finalUrl: 'https://cassinob.example.com/welcome?ref=1',
+    }),
+  });
+  assert.equal(okRecRes.status, 200);
+  const okRecData = await okRecRes.json();
+  assert.equal(okRecData.markedAccessed, true);
+  assert.equal(okRecData.item.accessCount, 1);
+  assert.ok(okRecData.item.lastAccessedDate);
+  assert.equal(okRecData.item.profileDirectory, 'Profile 5');
+
+  // 8. PATCH PWA temperature, name, notes, and profile -> updates PWA, broadcasts SSE, does NOT alter active session profile
+  const patchRes = await fetch(`${baseUrl}/api/pwas/int_pwa_2`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Cassino B Atualizado',
+      temperature: 'hot',
+      notes: 'Nota de teste',
+      profileDirectory: 'Profile 9',
+    }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patchData = await patchRes.json();
+  assert.equal(patchData.item.name, 'Cassino B Atualizado');
+  assert.equal(patchData.item.temperature, 'hot');
+  assert.equal(patchData.item.profileDirectory, 'Profile 9');
+
+  const checkWsRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}`);
+  const checkWsData = await checkWsRes.json();
+  assert.equal(checkWsData.session.profileDirectory, 'Profile 5'); // Running window profile remains unchanged
+  assert.equal(checkWsData.session.items[1].name, 'Cassino B Atualizado');
+
+  // 9. Extension config PUT & GET persistence
+  const cfgPutRes = await fetch(`${baseUrl}/api/extension/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      orientation: { defaultMode: 'portrait', autoDetectPG: true },
+      floatingMenuPosition: { x: 180, y: 260 },
+    }),
+  });
+  assert.equal(cfgPutRes.status, 200);
+  const cfgGetRes = await fetch(`${baseUrl}/api/extension/config`);
+  const cfgGetData = await cfgGetRes.json();
+  assert.equal(cfgGetData.config.orientation.defaultMode, 'portrait');
+  assert.deepEqual(cfgGetData.config.floatingMenuPosition, { x: 180, y: 260 });
+
+  // 10. End Work Session keeps currentIndex
+  const endRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/end`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keepPageOpen: true }),
+  });
+  assert.equal(endRes.status, 200);
+  const endData = await endRes.json();
+  assert.equal(endData.session.status, 'ended');
+  assert.equal(endData.session.currentIndex, 1);
+
+  await new Promise((r) => setTimeout(r, 100));
+  sseController.abort();
+  await sseFetch;
+  assert.ok(sseEvents.join('').includes('work_session_updated'));
+  assert.ok(sseEvents.join('').includes('pwa_updated'));
+});

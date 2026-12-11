@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, Globe, RotateCw, Upload } from 'lucide-react';
-import { PWAFolder, PWAItem } from '../types/pwa';
+import { PWAFolder, PWAItem, PWATemperature } from '../types/pwa';
 import { PWAIcon } from './PWAIcon';
 import { StarRating } from './StarRating';
 import {
@@ -49,6 +49,7 @@ export const AddEditPWAModal: React.FC<AddEditPWAModalProps> = ({
   const [aliasesText, setAliasesText] = useState('');
   const [pinned, setPinned] = useState(false);
   const [rating, setRating] = useState(0);
+  const [temperature, setTemperature] = useState<PWATemperature | ''>('');
   const [error, setError] = useState('');
   const wasOpenRef = useRef(false);
   const lastEditingIdRef = useRef<string | null>(null);
@@ -87,6 +88,7 @@ export const AddEditPWAModal: React.FC<AddEditPWAModalProps> = ({
       const initialRating = typeof editingItem.rating === 'number' ? editingItem.rating : (editingItem.pinned ? 5 : 0);
       setRating(initialRating);
       setPinned(initialRating > 0);
+      setTemperature(editingItem.temperature || '');
       setError('');
     } else {
       setName('');
@@ -100,6 +102,7 @@ export const AddEditPWAModal: React.FC<AddEditPWAModalProps> = ({
       setAliasesText('');
       setRating(0);
       setPinned(false);
+      setTemperature('');
       setError('');
     }
   }, [editingItem, isOpen, groupsList, defaultFolderId]);
@@ -166,6 +169,7 @@ export const AddEditPWAModal: React.FC<AddEditPWAModalProps> = ({
       aliases: parsedAliases.length > 0 ? parsedAliases : undefined,
       pinned: rating > 0 || pinned,
       rating,
+      temperature: temperature || undefined,
     });
     onClose();
   };
@@ -466,26 +470,46 @@ export const AddEditPWAModal: React.FC<AddEditPWAModalProps> = ({
             </div>
           </div>
 
-          {/* 1 to 5 Stars Classification */}
-          <div className="flex items-center justify-between pt-1 pb-1 px-1 rounded-lg bg-neutral-950/60 border border-neutral-800/60 p-2">
-            <div>
-              <label className="text-xs font-medium text-neutral-200 block">
-                Classificação (1 a 5 estrelas)
-              </label>
-              <p className="text-[10px] text-neutral-400">
-                {rating > 0
-                  ? `${rating} estrela${rating > 1 ? 's' : ''} (fixada com prioridade)`
-                  : 'Nenhuma estrela selecionada'}
-              </p>
+          {/* 1 to 5 Stars Classification & Temperature */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="flex items-center justify-between pt-1 pb-1 px-2 rounded-lg bg-neutral-950/60 border border-neutral-800/60 p-2">
+              <div>
+                <label className="text-xs font-medium text-neutral-200 block">
+                  Classificação
+                </label>
+                <p className="text-[10px] text-neutral-400">
+                  {rating > 0
+                    ? `${rating} estrela${rating > 1 ? 's' : ''}`
+                    : 'Sem estrelas'}
+                </p>
+              </div>
+              <StarRating
+                rating={rating}
+                onChange={(newRating) => {
+                  setRating(newRating);
+                  setPinned(newRating > 0);
+                }}
+                size="sm"
+              />
             </div>
-            <StarRating
-              rating={rating}
-              onChange={(newRating) => {
-                setRating(newRating);
-                setPinned(newRating > 0);
-              }}
-              size="md"
-            />
+
+            <div>
+              <label htmlFor="pwa-temperature" className="block text-xs font-medium text-neutral-300 mb-1">
+                Temperatura
+              </label>
+              <select
+                id="pwa-temperature"
+                data-testid="add-edit-temperature-select"
+                value={temperature}
+                onChange={(e) => setTemperature((e.target.value || '') as PWATemperature | '')}
+                className="w-full bg-neutral-950 border border-neutral-800 text-neutral-200 text-xs rounded-lg px-3 py-2 focus:outline-none focus:border-emerald-500"
+              >
+                <option value="">Sem temperatura</option>
+                <option value="hot">Quente</option>
+                <option value="warm">Morno</option>
+                <option value="cold">Frio</option>
+              </select>
+            </div>
           </div>
 
           {/* Form Actions */}

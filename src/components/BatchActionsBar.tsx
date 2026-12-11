@@ -20,6 +20,7 @@ import {
   Check,
   Eraser,
   User,
+  Play,
 } from 'lucide-react';
 import { DailyFlagKey, DailyFlagState, PWAFolder } from '../types/pwa';
 import { flattenFoldersHierarchy } from '../utils/folderLogic';
@@ -47,6 +48,7 @@ interface BatchActionsBarProps {
   onCreateAndAssignFolder?: (folderName: string) => void;
   onBatchSetProfile?: (profileDirectory: string | null) => void;
   onBatchExtractUrls?: () => void;
+  onStartWorkSession?: () => void;
   existingGroups?: string[];
   folders?: PWAFolder[];
   availableProfiles?: ChromeProfileOption[];
@@ -72,6 +74,7 @@ export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
   onCreateAndAssignFolder,
   onBatchSetProfile,
   onBatchExtractUrls,
+  onStartWorkSession,
   existingGroups = [],
   folders = [],
   availableProfiles = [],
@@ -175,6 +178,20 @@ export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
 
       {/* Center & Right: Bulk Action Buttons */}
       <div className="flex items-center gap-1.5 relative overflow-visible flex-wrap justify-end">
+        {/* Navegar Sequencialmente / Página de Trabalho */}
+        {onStartWorkSession && (
+          <button
+            type="button"
+            onClick={onStartWorkSession}
+            data-testid="batch-play-work-session-btn"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-neutral-950 font-bold transition-colors cursor-pointer whitespace-nowrap"
+            title="Abrir Página de Trabalho e iniciar navegação sequencial no perfil selecionado"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>Navegar ({selectedCount})</span>
+          </button>
+        )}
+
         {/* Estrelas em Massa */}
         <div className="relative">
           <button

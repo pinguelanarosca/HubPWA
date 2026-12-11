@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Plus,
   Upload,
@@ -9,15 +9,14 @@ import {
   ChevronDown,
   Link,
   Calendar,
-  Target,
   Power,
   History,
   Loader2,
   RefreshCw,
   Terminal,
-  Image as ImageIcon,
   FileUp,
   Copy,
+  Shield,
 } from 'lucide-react';
 import { PWAStats } from '../types/pwa';
 
@@ -48,6 +47,7 @@ interface TopBarProps {
   sameProfileDuplicatesCount?: number;
   isSyncingHistory?: boolean;
   activityStatus?: TopBarActivityStatus;
+  onOpenExtensionControls?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -68,9 +68,39 @@ export const TopBar: React.FC<TopBarProps> = ({
   sameProfileDuplicatesCount = 0,
   isSyncingHistory = false,
   activityStatus,
+  onOpenExtensionControls,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mdStatusInputRef = useRef<HTMLInputElement>(null);
+  const actionsMenuRef = useRef<HTMLDivElement>(null);
+  const newPwaMenuRef = useRef<HTMLDivElement>(null);
+
+  const [isActionsOpen, setIsActionsOpen] = useState(false);
+  const [isNewPwaMenuOpen, setIsNewPwaMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!isActionsOpen && !isNewPwaMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (actionsMenuRef.current && !actionsMenuRef.current.contains(e.target as Node)) {
+        setIsActionsOpen(false);
+      }
+      if (newPwaMenuRef.current && !newPwaMenuRef.current.contains(e.target as Node)) {
+        setIsNewPwaMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsActionsOpen(false);
+        setIsNewPwaMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isActionsOpen, isNewPwaMenuOpen]);
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -88,22 +118,30 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   const handleOpenExplorer = () => {
+    setIsNewPwaMenuOpen(false);
     fileInputRef.current?.click();
   };
 
   const isExecuting = Boolean(activityStatus?.isExecuting || isSyncingHistory);
-  const executingText = activityStatus?.executingLabel || (isSyncingHistory ? 'Sincronizando...' : 'Executando...');
+  const executingText =
+    activityStatus?.executingLabel || (isSyncingHistory ? 'Sincronizando histórico...' : 'Executando...');
   const isUpdatingIcons = Boolean(activityStatus?.isUpdatingIcons);
-  const iconsText = activityStatus?.iconsLabel || 'Atualizando...';
+  const iconsText = activityStatus?.iconsLabel || 'Atualizando ícones...';
   const isRunningScript = Boolean(activityStatus?.isRunningScript);
-  const scriptText = activityStatus?.scriptLabel || 'Rodando...';
+  const scriptText = activityStatus?.scriptLabel || 'Executando script...';
+  const hasAnyActiveProcess = isExecuting || isUpdatingIcons || isRunningScript;
+
+  const activeProcessSummary = [
+    isExecuting ? executingText : null,
+    isUpdatingIcons ? iconsText : null,
+    isRunningScript ? scriptText : null,
+  ]
+    .filter(Boolean)
+    .join(' • ');
 
   return (
-    <header
-      data-testid="topbar"
-      className="relative z-20 bg-[#0d0e12]/95"
-    >
-      {/* Hidden file input for native Ubuntu .desktop files */}
+    <header data-testid="topbar" className="relative z-20 bg-[#0d0e12]">
+      {/* Hidden file inputs */}
       <input
         ref={fileInputRef}
         type="file"
@@ -124,307 +162,392 @@ export const TopBar: React.FC<TopBarProps> = ({
         data-testid="topbar-md-status-file-input"
       />
 
-      <div className="max-w-7xl mx-auto px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 min-w-0">
-        {/* Brand Header */}
-        <div className="flex items-center gap-2 shrink-0">
+      <div className="w-full px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        {/* Left: App Identity + Dynamic Top-Left Execution Indicator */}
+        <div className="order-1 flex items-center gap-2.5 shrink-0 min-w-0">
           <a
             href="/"
-            className="text-sm sm:text-base font-bold tracking-tight text-white hover:text-neutral-200 transition-colors whitespace-nowrap flex items-center gap-2"
+            className="inline-flex items-center gap-2 text-sm font-bold tracking-tight text-white hover:text-neutral-200 transition-colors whitespace-nowrap shrink-0"
           >
             <img
               src="/favicon.svg"
-              alt="Chrome PWA Hub Logo"
-              className="w-6 h-6 rounded-md shadow-md shrink-0"
+              alt="Chrome PWA Hub"
+              className="w-5 h-5 rounded shrink-0"
             />
-            <span className="font-extrabold text-white text-sm sm:text-base">Chrome PWA Hub</span>
+            <span>Chrome PWA Hub</span>
           </a>
+
+          <span aria-hidden="true" className="hidden sm:inline-block h-3.5 w-px bg-white/10 shrink-0" />
+
+          {/* Dynamic Execution Status Indicator */}
+          <div
+            data-testid="topbar-activity-status"
+            aria-live="polite"
+            title={hasAnyActiveProcess ? activeProcessSummary : 'Sistema pronto (sem processos em execução)'}
+            className={`hidden sm:inline-flex items-center gap-1.5 shrink-0 max-w-[160px] lg:max-w-[240px] xl:max-w-[300px] text-[11px] whitespace-nowrap overflow-hidden ${
+              hasAnyActiveProcess ? 'text-neutral-200 font-medium' : 'text-neutral-500'
+            }`}
+          >
+            {!hasAnyActiveProcess ? (
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500/70 shrink-0" />
+                <span>Pronto</span>
+              </span>
+            ) : (
+              <div className="inline-flex items-center gap-2 min-w-0 truncate">
+                {isExecuting && (
+                  <span
+                    data-testid="topbar-status-executing"
+                    className="inline-flex items-center gap-1 text-amber-300 min-w-0"
+                  >
+                    <Loader2 className="w-3 h-3 text-amber-400 animate-spin shrink-0" />
+                    <span className="truncate">{executingText}</span>
+                  </span>
+                )}
+                {isUpdatingIcons && (
+                  <span
+                    data-testid="topbar-status-icons"
+                    className="inline-flex items-center gap-1 text-sky-300 min-w-0"
+                  >
+                    <RefreshCw className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
+                    <span className="truncate">{iconsText}</span>
+                  </span>
+                )}
+                {isRunningScript && (
+                  <span
+                    data-testid="topbar-status-script"
+                    className="inline-flex items-center gap-1 text-violet-300 min-w-0"
+                  >
+                    <Terminal className="w-3 h-3 text-violet-400 shrink-0" />
+                    <span className="truncate">{scriptText}</span>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Real-time Activity Status Indicators (Executing, Updating Icons, Running Script) */}
+        {/* Center/Right: Date + Accessed (green) + Pending (red) + Daily Progress */}
         <div
-          data-testid="topbar-activity-status"
-          aria-live="polite"
-          className="hidden md:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#14151a] border border-[#242633] text-[10px] font-medium whitespace-nowrap min-w-0 shrink max-w-[230px] xl:max-w-[265px] overflow-hidden"
-        >
-          {/* Executing Action Status */}
-          <span
-            data-testid="topbar-status-executing"
-            title={isExecuting ? `Executando: ${executingText}` : 'Execução: nenhuma ação ativa'}
-            className={`inline-flex items-center gap-1 min-w-0 transition-colors ${
-              isExecuting ? 'text-amber-300 font-semibold' : 'text-neutral-500'
-            }`}
-          >
-            {isExecuting ? (
-              <Loader2 className="w-3 h-3 text-amber-400 animate-spin shrink-0" />
-            ) : (
-              <span className="w-1.5 h-1.5 rounded-full bg-neutral-600 shrink-0" />
-            )}
-            <span className="truncate max-w-[72px] xl:max-w-[84px]">
-              {isExecuting ? executingText : 'Exec.'}
-            </span>
-          </span>
-
-          <span aria-hidden="true" className="h-3 w-px bg-[#242633] shrink-0" />
-
-          {/* Updating Icons Status */}
-          <span
-            data-testid="topbar-status-icons"
-            title={isUpdatingIcons ? `Ícones: ${iconsText}` : 'Ícones: atualização inativa'}
-            className={`inline-flex items-center gap-1 min-w-0 transition-colors ${
-              isUpdatingIcons ? 'text-sky-300 font-semibold' : 'text-neutral-500'
-            }`}
-          >
-            {isUpdatingIcons ? (
-              <RefreshCw className="w-3 h-3 text-sky-400 animate-spin shrink-0" />
-            ) : (
-              <ImageIcon className="w-3 h-3 text-neutral-600 shrink-0" />
-            )}
-            <span className="truncate max-w-[66px] xl:max-w-[76px]">
-              {isUpdatingIcons ? iconsText : 'Ícones'}
-            </span>
-          </span>
-
-          <span aria-hidden="true" className="h-3 w-px bg-[#242633] shrink-0" />
-
-          {/* Running Script Status */}
-          <span
-            data-testid="topbar-status-script"
-            title={isRunningScript ? `Script ativo: ${scriptText}` : 'Script: nenhum em execução'}
-            className={`inline-flex items-center gap-1 min-w-0 transition-colors ${
-              isRunningScript ? 'text-violet-300 font-semibold' : 'text-neutral-500'
-            }`}
-          >
-            <Terminal
-              className={`w-3 h-3 shrink-0 ${
-                isRunningScript ? 'text-violet-400 animate-pulse' : 'text-neutral-600'
-              }`}
-            />
-            <span className="truncate max-w-[72px] xl:max-w-[84px]">
-              {isRunningScript ? scriptText : 'Script'}
-            </span>
-          </span>
-        </div>
-
-        {/* Compact Single-Row Stats & Progress Bar */}
-        <div
-          className="hidden lg:flex items-center gap-1.5 text-[11px] text-neutral-300 whitespace-nowrap shrink-0 notranslate"
+          className="order-3 xl:order-2 w-full xl:w-auto flex flex-wrap items-center justify-between xl:justify-center gap-x-3 gap-y-1 text-[11px] text-neutral-300 whitespace-nowrap shrink-0 notranslate tabular-nums pt-0.5 xl:pt-0 border-t border-white/[0.04] xl:border-t-0"
           translate="no"
         >
-          {/* Current Date */}
-          <div className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#14151a] border border-[#242633]">
-            <Calendar className="w-3 h-3 text-neutral-400 shrink-0" />
-            <span className="font-medium text-neutral-200">{todayDisplay}</span>
-          </div>
+          <span className="inline-flex items-center gap-1.5 text-neutral-400">
+            <Calendar className="w-3 h-3 text-neutral-500 shrink-0" />
+            <span>{todayDisplay}</span>
+          </span>
 
-          {/* Accessed Chip */}
-          <div
-            title={`Verde: ${stats.accessedTodayCount} acessadas hoje`}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-950/60 border border-emerald-800/80 text-emerald-300 font-semibold"
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            <span className="tabular-nums">{stats.accessedTodayCount} acess.</span>
-          </div>
-
-          {/* Pending Chip */}
-          <div
-            title={`Vermelho: ${stats.pendingTodayCount} pendentes hoje`}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-950/60 border border-rose-800/80 text-rose-300 font-semibold"
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
-            <span className="tabular-nums">{stats.pendingTodayCount} pend.</span>
-          </div>
-
-          {/* Completion % + Compact Visual Progress Bar */}
-          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#14151a] border border-[#242633] text-neutral-300">
-            <Target className="w-3 h-3 text-emerald-400 shrink-0" />
-            <span className="font-bold text-white tabular-nums">{stats.completionPercentage}%</span>
-            <div className="w-14 bg-[#1b1c24] rounded-full h-1.5 overflow-hidden border border-[#262835]">
-              <div
-                className="bg-emerald-400 h-full rounded-full transition-all duration-300"
-                style={{ width: `${stats.completionPercentage}%` }}
-              />
-            </div>
-            <span className="font-mono text-[10px] text-neutral-400 tabular-nums">
-              {stats.accessedTodayCount}/{stats.total}
+          <div className="inline-flex items-center gap-3">
+            <span
+              title={`${stats.accessedTodayCount} acessadas hoje`}
+              className="inline-flex items-center gap-1.5 text-emerald-400 font-semibold"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+              <span>{stats.accessedTodayCount} acess.</span>
             </span>
+
+            <span
+              title={`${stats.pendingTodayCount} pendentes hoje`}
+              className="inline-flex items-center gap-1.5 text-rose-400 font-semibold"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
+              <span>{stats.pendingTodayCount} pend.</span>
+            </span>
+
+            <div className="inline-flex items-center gap-2">
+              <span className="font-semibold text-white">{stats.completionPercentage}%</span>
+              <div className="w-14 h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className="bg-emerald-400 h-full rounded-full transition-all duration-300"
+                  style={{ width: `${stats.completionPercentage}%` }}
+                />
+              </div>
+              <span className="font-mono text-[10px] text-neutral-400">
+                {stats.accessedTodayCount}/{stats.total}
+              </span>
+            </div>
           </div>
         </div>
 
-        {/* Action Controls */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Daily Actions Dropdown */}
-          <div className="relative group/actions">
+        {/* Right: Ações do Dia + Autostart + Atualizar + Nova PWA */}
+        <div className="order-2 xl:order-3 flex items-center gap-1.5 shrink-0">
+          {/* Ações do Dia Dropdown */}
+          <div className="relative" ref={actionsMenuRef}>
             <button
               type="button"
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:text-white bg-[#14151a] hover:bg-[#1e2028] border border-[#242633] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              data-testid="topbar-actions-btn"
+              aria-expanded={isActionsOpen}
+              onClick={() => {
+                setIsActionsOpen((prev) => !prev);
+                setIsNewPwaMenuOpen(false);
+              }}
+              className={`h-7 inline-flex items-center gap-1 px-2.5 text-[11px] font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap ${
+                isActionsOpen
+                  ? 'bg-[#1f222c] border-white/20 text-white'
+                  : 'bg-[#14161c] hover:bg-[#1c1f28] border-white/[0.08] text-neutral-200 hover:text-white'
+              }`}
             >
               <span>Ações do Dia</span>
-              <ChevronDown className="w-3 h-3 text-neutral-400" />
+              <ChevronDown
+                className={`w-3 h-3 text-neutral-400 transition-transform ${isActionsOpen ? 'rotate-180' : ''}`}
+              />
             </button>
-            <div className="absolute right-0 mt-1 w-60 py-1 bg-[#14151a] border border-[#242633] rounded-xl shadow-2xl opacity-0 invisible group-hover/actions:opacity-100 group-hover/actions:visible transition-all z-50 text-xs">
-              <button
-                type="button"
-                onClick={onMarkAllToday}
-                className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] hover:text-emerald-400 flex items-center gap-2 cursor-pointer"
+
+            {isActionsOpen && (
+              <div
+                data-testid="topbar-actions-menu"
+                className="absolute right-0 top-full mt-1.5 w-64 py-1.5 bg-[#13151b] border border-white/[0.1] rounded-lg shadow-xl shadow-black/70 z-50 text-xs text-neutral-200"
               >
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Marcar todas como acessadas</span>
-              </button>
-              <button
-                type="button"
-                onClick={onResetToday}
-                className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] hover:text-rose-400 flex items-center gap-2 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5 text-rose-400" />
-                <span>Resetar status de hoje</span>
-              </button>
-              {onSyncProfileHistory && (
+                {/* Group: Status de Hoje */}
+                <div className="px-3 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                  Status de Hoje
+                </div>
                 <button
                   type="button"
-                  data-testid="topbar-sync-history-btn"
-                  disabled={isSyncingHistory}
-                  onClick={onSyncProfileHistory}
-                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] hover:text-emerald-400 disabled:opacity-60 flex items-center gap-2 cursor-pointer font-medium"
+                  onClick={() => {
+                    setIsActionsOpen(false);
+                    onMarkAllToday();
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-emerald-300 flex items-center gap-2 cursor-pointer transition-colors"
                 >
-                  <History className={`w-3.5 h-3.5 text-emerald-400 ${isSyncingHistory ? 'animate-spin' : ''}`} />
-                  <span>{isSyncingHistory ? 'Sincronizando histórico...' : 'Sincronizar Histórico dos Perfis'}</span>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Marcar todas como acessadas</span>
                 </button>
-              )}
-              {onRescanLocalPWAs && (
                 <button
                   type="button"
-                  onClick={onRescanLocalPWAs}
-                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] hover:text-emerald-400 flex items-center gap-2 cursor-pointer"
+                  onClick={() => {
+                    setIsActionsOpen(false);
+                    onResetToday();
+                  }}
+                  className="w-full text-left px-3 py-1.5 text-rose-400 hover:bg-rose-950/50 hover:text-rose-300 flex items-center gap-2 cursor-pointer transition-colors"
                 >
-                  <RotateCw className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Sincronizar PWAs locais</span>
+                  <RotateCcw className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  <span>Resetar status de hoje</span>
                 </button>
-              )}
-              {onRefreshAllIcons && (
+
+                {/* Group: Sincronização & Ícones */}
+                {(onSyncProfileHistory || onRescanLocalPWAs || onRefreshAllIcons) && (
+                  <>
+                    <div className="border-t border-white/[0.06] my-1.5" />
+                    <div className="px-3 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                      Sincronização e Ícones
+                    </div>
+                    {onSyncProfileHistory && (
+                      <button
+                        type="button"
+                        data-testid="topbar-sync-history-btn"
+                        disabled={isSyncingHistory}
+                        onClick={() => {
+                          setIsActionsOpen(false);
+                          onSyncProfileHistory();
+                        }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-emerald-300 disabled:opacity-50 flex items-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <History
+                          className={`w-3.5 h-3.5 text-emerald-400 shrink-0 ${isSyncingHistory ? 'animate-spin' : ''}`}
+                        />
+                        <span>
+                          {isSyncingHistory ? 'Sincronizando histórico...' : 'Sincronizar Histórico dos Perfis'}
+                        </span>
+                      </button>
+                    )}
+                    {onRescanLocalPWAs && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsActionsOpen(false);
+                          onRescanLocalPWAs();
+                        }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-emerald-300 flex items-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <RotateCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span>Sincronizar PWAs locais</span>
+                      </button>
+                    )}
+                    {onRefreshAllIcons && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsActionsOpen(false);
+                          onRefreshAllIcons();
+                        }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-sky-300 flex items-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        <span>Recarregar todos os ícones</span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {/* Group: Dados e Backup */}
+                <div className="border-t border-white/[0.06] my-1.5" />
+                <div className="px-3 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                  Dados e Backup
+                </div>
+                {onSelectMarkdownStatusFile && (
+                  <button
+                    type="button"
+                    data-testid="topbar-import-md-status-btn"
+                    onClick={() => {
+                      setIsActionsOpen(false);
+                      mdStatusInputRef.current?.click();
+                    }}
+                    title="Enviar documento .md exportado para atualizar status (Acessada/Pendente) e Perfil do Chrome das PWAs"
+                    className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-sky-300 flex items-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <FileUp className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>Atualizar Status / Perfil (.md)</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={onRefreshAllIcons}
-                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] hover:text-sky-400 flex items-center gap-2 cursor-pointer font-medium"
+                  onClick={() => {
+                    setIsActionsOpen(false);
+                    onOpenBackupModal();
+                  }}
+                  className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-white flex items-center gap-2 cursor-pointer transition-colors"
                 >
-                  <RotateCw className="w-3.5 h-3.5 text-sky-400" />
-                  <span>Recarregar todos os ícones</span>
+                  <Upload className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                  <span>Backup / Restaurar</span>
                 </button>
-              )}
-              {onRemoveSameProfileDuplicates && (
-                <button
-                  type="button"
-                  data-testid="topbar-remove-duplicates-btn"
-                  onClick={onRemoveSameProfileDuplicates}
-                  title="Remover cópias com a mesma URL apenas dentro do mesmo perfil do Chrome"
-                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] hover:text-amber-300 flex items-center justify-between gap-2 cursor-pointer font-medium"
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <Copy className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span className="truncate">Remover duplicadas (mesmo perfil)</span>
-                  </span>
-                  {sameProfileDuplicatesCount > 0 && (
-                    <span className="text-[10px] font-mono font-bold text-amber-300 shrink-0">
-                      ({sameProfileDuplicatesCount})
-                    </span>
-                  )}
-                </button>
-              )}
-              <div className="border-t border-[#242633] my-1" />
-              {onSelectMarkdownStatusFile && (
-                <button
-                  type="button"
-                  data-testid="topbar-import-md-status-btn"
-                  onClick={() => mdStatusInputRef.current?.click()}
-                  title="Enviar documento .md exportado para atualizar status (Acessada/Pendente) e Perfil do Chrome das PWAs"
-                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] hover:text-sky-300 flex items-center gap-2 cursor-pointer font-medium"
-                >
-                  <FileUp className="w-3.5 h-3.5 text-sky-400" />
-                  <span>Atualizar Status / Perfil (.md)</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onOpenBackupModal}
-                className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] flex items-center gap-2 cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5 text-neutral-400" />
-                <span>Backup / Restaurar</span>
-              </button>
-            </div>
+
+                {/* Group: Extensão Auxiliar */}
+                {onOpenExtensionControls && (
+                  <>
+                    <div className="border-t border-white/[0.06] my-1.5" />
+                    <div className="px-3 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                      Extensão Auxiliar
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="topbar-extension-controls-btn"
+                      onClick={() => {
+                        setIsActionsOpen(false);
+                        onOpenExtensionControls();
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-emerald-300 flex items-center gap-2 cursor-pointer transition-colors"
+                    >
+                      <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>Orientação & Antipopup</span>
+                    </button>
+                  </>
+                )}
+
+                {/* Group: Limpeza (Destructive) */}
+                {onRemoveSameProfileDuplicates && (
+                  <>
+                    <div className="border-t border-white/[0.06] my-1.5" />
+                    <div className="px-3 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                      Limpeza
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="topbar-remove-duplicates-btn"
+                      onClick={() => {
+                        setIsActionsOpen(false);
+                        onRemoveSameProfileDuplicates();
+                      }}
+                      title="Remover cópias com a mesma URL apenas dentro do mesmo perfil do Chrome"
+                      className="w-full text-left px-3 py-1.5 text-rose-400 hover:bg-rose-950/50 hover:text-rose-300 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Copy className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <span className="truncate">Remover duplicadas (mesmo perfil)</span>
+                      </span>
+                      {sameProfileDuplicatesCount > 0 && (
+                        <span className="text-[10px] font-mono font-semibold text-rose-300 shrink-0">
+                          ({sameProfileDuplicatesCount})
+                        </span>
+                      )}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* Autostart Ubuntu Button */}
+          {/* Autostart */}
           {onOpenAutostartModal && (
             <button
               type="button"
               onClick={onOpenAutostartModal}
               title="Configurar inicialização automática ao ligar ou reiniciar o PC (Ubuntu)"
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:text-emerald-200 bg-emerald-950/60 hover:bg-emerald-900/80 border border-emerald-800/80 rounded-md transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              className="h-7 inline-flex items-center gap-1 px-2.5 text-[11px] font-medium text-emerald-300 hover:text-emerald-200 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/25 rounded-md transition-colors cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <Power className="w-3.5 h-3.5 text-emerald-400" />
+              <Power className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="hidden md:inline">Autostart</span>
             </button>
           )}
 
-          {/* GitHub Update Button */}
+          {/* Atualizar */}
           <button
             type="button"
             onClick={onOpenUpdateModal}
             title="Atualizar do GitHub"
-            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-neutral-200 hover:text-white bg-[#14151a] hover:bg-[#1e2028] border border-[#242633] rounded-md transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+            className="h-7 inline-flex items-center gap-1 px-2.5 text-[11px] font-medium text-neutral-200 hover:text-white bg-[#14161c] hover:bg-[#1c1f28] border border-white/[0.08] rounded-md transition-colors cursor-pointer shrink-0 whitespace-nowrap"
           >
-            <RotateCw className="w-3 h-3 text-emerald-400" />
+            <RotateCw className="w-3 h-3 text-emerald-400 shrink-0" />
             <span className="hidden sm:inline">Atualizar</span>
           </button>
 
-          {/* Primary CTA: "Nova PWA" */}
-          <div className="relative inline-flex items-stretch rounded-md shadow-sm">
+          {/* Primary CTA: Nova PWA */}
+          <div className="relative inline-flex items-stretch h-7" ref={newPwaMenuRef}>
             <button
               type="button"
               onClick={handleOpenExplorer}
               title="Abrir explorador de arquivos do Ubuntu (.desktop)"
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-neutral-950 bg-emerald-400 hover:bg-emerald-300 rounded-l-md transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2.5 text-[11px] font-bold text-neutral-950 bg-emerald-400 hover:bg-emerald-300 rounded-l-md transition-colors cursor-pointer shrink-0 whitespace-nowrap"
             >
-              <Plus className="w-3.5 h-3.5 text-neutral-950 stroke-[3]" />
+              <Plus className="w-3.5 h-3.5 text-neutral-950 stroke-[2.75]" />
               <span>Nova PWA</span>
             </button>
 
-            {/* Dropdown toggle */}
-            <div className="relative group/newpwa">
-              <button
-                type="button"
-                aria-label="Mais opções de cadastro"
-                className="h-full px-1 bg-emerald-500 hover:bg-emerald-400 text-neutral-950 rounded-r-md border-l border-emerald-600/40 flex items-center justify-center cursor-pointer transition-colors"
-              >
-                <ChevronDown className="w-3 h-3" />
-              </button>
+            <button
+              type="button"
+              aria-label="Mais opções de cadastro"
+              aria-expanded={isNewPwaMenuOpen}
+              onClick={() => {
+                setIsNewPwaMenuOpen((prev) => !prev);
+                setIsActionsOpen(false);
+              }}
+              className="px-1.5 bg-emerald-500 hover:bg-emerald-400 text-neutral-950 rounded-r-md border-l border-emerald-600/30 flex items-center justify-center cursor-pointer transition-colors"
+            >
+              <ChevronDown className="w-3 h-3" />
+            </button>
 
-              <div className="absolute right-0 mt-1 w-56 py-1 bg-[#14151a] border border-[#242633] rounded-xl shadow-2xl opacity-0 invisible group-hover/newpwa:opacity-100 group-hover/newpwa:visible transition-all z-50 text-xs">
+            {isNewPwaMenuOpen && (
+              <div className="absolute right-0 top-full mt-1.5 w-60 py-1.5 bg-[#13151b] border border-white/[0.1] rounded-lg shadow-xl shadow-black/70 z-50 text-xs">
                 <button
                   type="button"
                   onClick={handleOpenExplorer}
-                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] flex items-center gap-2 cursor-pointer"
+                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-white/[0.05] flex items-center gap-2 cursor-pointer transition-colors"
                 >
-                  <FolderOpen className="w-3.5 h-3.5 text-emerald-400" />
+                  <FolderOpen className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <div>
                     <span className="font-semibold block text-white">Selecionar arquivos .desktop</span>
-                    <span className="text-[10px] text-neutral-400 block font-mono">~/.local/share/applications</span>
+                    <span className="text-[10px] text-neutral-400 block font-mono">
+                      ~/.local/share/applications
+                    </span>
                   </div>
                 </button>
-                <div className="border-t border-[#242633] my-1" />
+                <div className="border-t border-white/[0.06] my-1" />
                 <button
                   type="button"
-                  onClick={onOpenManualAddModal}
-                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-[#1e2028] flex items-center gap-2 cursor-pointer"
+                  onClick={() => {
+                    setIsNewPwaMenuOpen(false);
+                    onOpenManualAddModal();
+                  }}
+                  className="w-full text-left px-3 py-2 text-neutral-200 hover:bg-white/[0.05] flex items-center gap-2 cursor-pointer transition-colors"
                 >
-                  <Link className="w-3.5 h-3.5 text-neutral-400" />
+                  <Link className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
                   <div>
-                    <span className="font-medium block text-neutral-300">Cadastrar URL manualmente</span>
+                    <span className="font-medium block text-neutral-200">Cadastrar URL manualmente</span>
                     <span className="text-[10px] text-neutral-400 block">Digitar nome e endereço</span>
                   </div>
                 </button>
               </div>
-            </div>
+            )}
           </div>
         </div>
       </div>

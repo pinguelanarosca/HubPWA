@@ -20,10 +20,18 @@ import {
   isAndroidOrRedroidApp,
   isChromeShortcutLocalCandidate,
   isPreservableIconUrl,
+  markAsAccessed,
   normalizeChromeProfileInput,
   sanitizeLauncherMetadataForProfile,
+  toggleAccessedToday,
 } from './src/utils/pwaLogic.js';
-import type { AccessHistoryEntry } from './src/types/pwa.js';
+import type {
+  AccessHistoryEntry,
+  ExtensionConfig,
+  PWAItem,
+  PWATemperature,
+  WorkSession,
+} from './src/types/pwa.js';
 import {
   chromeWebkitTimeToLocalIso,
   collapseRapidChromeVisits,
@@ -39,11 +47,24 @@ import {
   decodeLaunchBridgePayload,
   extractExecFromDesktopContent,
   buildLinuxLaunchCandidates,
+  buildWorkSessionChromeCommands,
   parseDirectSpawnCommand,
   normalizeLaunchUrl,
   shouldUseWaylandCloneBridge,
   resolveServerPort,
 } from './src/utils/launchConfig.js';
+import {
+  createWorkSessionState,
+  endWorkSessionState,
+  navigateWorkSession,
+  recordWorkSessionNavigation,
+  syncItemEditsIntoSession,
+  validateSessionSingleProfile,
+} from './src/utils/workSessionLogic.js';
+import {
+  createDefaultExtensionConfig,
+  migrateExtensionConfig,
+} from './src/utils/extensionConfigLogic.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -51,7 +72,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DATA_DIR = path.resolve(__dirname, 'data');
-const STATE_FILE = path.join(DATA_DIR, 'hubpwa_state.json');
+const STATE_FILE = process.env.HUBPWA_STATE_FILE
+  ? path.resolve(process.env.HUBPWA_STATE_FILE)
+  : path.join(DATA_DIR, 'hubpwa_state.json');
+const EXTENSION_DIR = path.resolve(__dirname, 'extension');
 
 interface ServerPWAFolder {
   id: string;
@@ -72,6 +96,7 @@ interface ServerPWAState {
   profileDirectory?: string;
   rating?: number;
   pinned?: boolean;
+  temperature?: PWATemperature | null;
   icon?: string;
   group?: string;
   folderId?: string | null;
@@ -90,6 +115,7 @@ interface ServerPWAState {
   accessLogs?: string[];
   accessHistory?: AccessHistoryEntry[];
   accessCount?: number;
+  createdAt?: string;
   updatedAt?: string;
 }
 
@@ -98,14 +124,17 @@ interface ServerDb {
   pwas: Record<string, ServerPWAState>;
   folders: ServerPWAFolder[];
   deletedIds: string[];
+  workSessions?: Record<string, WorkSession>;
+  extensionConfig?: ExtensionConfig;
 }
 
 let inMemoryDb: ServerDb | null = null;
 
 function loadServerDb(): ServerDb {
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    const targetDir = path.dirname(STATE_FILE);
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
     }
     if (fs.existsSync(STATE_FILE)) {
       const data = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8'));
@@ -122,26 +151,41 @@ function loadServerDb(): ServerDb {
           pwas: cleanPwas,
           folders: Array.isArray(data.folders) ? data.folders : [],
           deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
+          workSessions:
+            data.workSessions && typeof data.workSessions === 'object' ? data.workSessions : {},
+          extensionConfig: data.extensionConfig
+            ? migrateExtensionConfig(data.extensionConfig)
+            : createDefaultExtensionConfig(),
         };
       }
     }
   } catch (err) {
     console.warn('Aviso ao carregar hubpwa_state.json:', err);
   }
-  return { version: 1, pwas: {}, folders: [], deletedIds: [] };
+  return {
+    version: 1,
+    pwas: {},
+    folders: [],
+    deletedIds: [],
+    workSessions: {},
+    extensionConfig: createDefaultExtensionConfig(),
+  };
 }
 
 function getDb(): ServerDb {
   if (!inMemoryDb) {
     inMemoryDb = loadServerDb();
   }
+  if (!inMemoryDb.workSessions) inMemoryDb.workSessions = {};
+  if (!inMemoryDb.extensionConfig) inMemoryDb.extensionConfig = createDefaultExtensionConfig();
   return inMemoryDb;
 }
 
 function saveServerDb(db: ServerDb) {
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    const targetDir = path.dirname(STATE_FILE);
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
     }
     const tempFile = `${STATE_FILE}.tmp.${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     fs.writeFileSync(tempFile, JSON.stringify(db, null, 2), 'utf-8');
@@ -227,12 +271,37 @@ function findStoredState(
   return null;
 }
 
-const app = express();
+export const app = express();
 const PORT = resolveServerPort(process.argv, process.env);
 const GITHUB_REPO = 'pinguelanarosca/HubPWA';
 const DEFAULT_BRANCH = 'main';
 
 app.use(express.json({ limit: '25mb' }));
+
+// SSE live sync clients for immediate updates between Hub, Work Page, and Extension
+const sseClients = new Set<express.Response>();
+function broadcastHubEvent(event: string, data: unknown) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+app.get('/api/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, at: new Date().toISOString() })}\n\n`);
+  sseClients.add(res);
+  req.on('close', () => {
+    sseClients.delete(res);
+  });
+});
 
 // Memoize executable path lookups via fs.accessSync (0 shell forks, <0.05ms)
 const commandPathCache = new Map<string, string | null>();
@@ -1123,6 +1192,64 @@ app.get('/api/launch-capability.js', (_req, res) => {
   return res.send(`window.__HUB_CAN_LAUNCH_NATIVE__ = ${canLaunchNative ? 'true' : 'false'};\n`);
 });
 
+// GET /api/pwas - Unified endpoint for Hub frontend loading
+app.get('/api/pwas', (_req, res) => {
+  try {
+    const { items: consolidatedApps } = scanLocalPWAsWithStats();
+    const pwaItems = convertParsedToPWAs(consolidatedApps);
+    const db = getDb();
+    const activeItems = pwaItems
+      .filter((pwa) => !db.deletedIds.includes(pwa.id) && !isAndroidOrRedroidApp(pwa))
+      .map((pwa) => {
+        const stored = findStoredState(pwa, db);
+        if (stored) {
+          const workingIcon = isPreservableIconUrl(stored.icon) ? stored.icon : pwa.icon;
+          const mergedProfile = stored.profileDirectory || pwa.profileDirectory;
+          return {
+            ...pwa,
+            name: stored.name || pwa.name,
+            category: stored.category || pwa.category,
+            group: stored.group || stored.category || pwa.category,
+            folderId: stored.folderId !== undefined ? stored.folderId : pwa.folderId,
+            icon: workingIcon || pwa.icon,
+            profileDirectory: mergedProfile,
+            aliases: Array.isArray(stored.aliases) ? stored.aliases : pwa.aliases,
+            ...(stored.flags ? { flags: stored.flags } : {}),
+            ...(stored.clonedFromId ? { clonedFromId: stored.clonedFromId } : {}),
+            notes: stored.notes !== undefined ? stored.notes : pwa.notes,
+            rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
+            pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
+            lastAccessedDate: stored.lastAccessedDate || pwa.lastAccessedDate,
+            accessLogs: Array.isArray(stored.accessLogs) ? stored.accessLogs : pwa.accessLogs,
+            accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
+            accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
+          };
+        }
+        return pwa;
+      });
+
+    const groupsSet = new Set<string>();
+    activeItems.forEach((p) => groupsSet.add(p.group || p.category || 'Geral'));
+    const groups = Array.from(groupsSet);
+    const chromeProfilesRaw = getDiscoveredChromeProfiles();
+    const chromeProfiles = chromeProfilesRaw.map((p) => ({
+      name: p.displayName || p.directory,
+      directory: p.directory,
+    }));
+
+    return res.json({
+      success: true,
+      pwas: activeItems,
+      folders: db.folders || [],
+      groups,
+      chromeProfiles,
+    });
+  } catch (err) {
+    console.error('Erro em GET /api/pwas:', err);
+    return res.status(500).json({ success: false, pwas: [], folders: [], groups: ['Geral'], chromeProfiles: [], error: (err as Error).message });
+  }
+});
+
 // GET /api/pwas/state - Retrieve server-persisted user state
 app.get('/api/pwas/state', (_req, res) => {
   try {
@@ -1235,6 +1362,12 @@ app.post('/api/pwas/state', (req, res) => {
           notes: item.notes || '',
           rating: typeof item.rating === 'number' ? item.rating : (item.pinned ? 5 : 0),
           pinned: Boolean(item.pinned || (item.rating && item.rating > 0)),
+          temperature:
+            item.temperature === 'hot' || item.temperature === 'warm' || item.temperature === 'cold'
+              ? item.temperature
+              : item.temperature === null
+              ? null
+              : db.pwas[item.id]?.temperature ?? null,
           lastAccessedDate: item.lastAccessedDate || null,
           accessLogs: Array.isArray(item.accessLogs)
             ? item.accessLogs.slice(0, 80)
@@ -1249,6 +1382,7 @@ app.post('/api/pwas/state', (req, res) => {
     }
 
     saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'batch_state' });
     return res.json({ success: true, count: Object.keys(db.pwas).length, folderCount: db.folders.length });
   } catch (err) {
     console.error('Erro ao salvar estado:', err);
@@ -1280,9 +1414,178 @@ app.post('/api/pwas/delete', (req, res) => {
       delete db.pwas[targetId];
     }
     saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'delete', deletedIds: targetIds });
     return res.json({ success: true, deletedId: targetIds[0], deletedIds: targetIds });
   } catch (err) {
     return res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+// PATCH /api/pwas/:id - Single PWA update (used by Work Page, Floating Menu, and Extension)
+app.patch('/api/pwas/:id', (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) return res.status(400).json({ success: false, error: 'ID obrigatório' });
+    const db = getDb();
+    const existing = db.pwas[id];
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'PWA não encontrada' });
+    }
+
+    const patch = req.body || {};
+    let next: ServerPWAState = { ...existing };
+
+    if (typeof patch.name === 'string' && patch.name.trim()) {
+      next.name = patch.name.trim();
+    }
+    if (typeof patch.url === 'string' && patch.url.trim()) {
+      next.url = patch.url.trim();
+    }
+    if (typeof patch.notes === 'string') {
+      next.notes = patch.notes;
+    }
+    if (typeof patch.group === 'string' && patch.group.trim()) {
+      next.group = patch.group.trim();
+      next.category = patch.group.trim();
+    } else if (typeof patch.category === 'string' && patch.category.trim()) {
+      next.category = patch.category.trim();
+      next.group = patch.category.trim();
+    }
+    if (patch.folderId !== undefined) {
+      next.folderId = patch.folderId ? String(patch.folderId) : null;
+    }
+    if (typeof patch.rating === 'number') {
+      const clamped = Math.max(0, Math.min(5, Math.round(patch.rating)));
+      next.rating = clamped;
+      next.pinned = clamped > 0;
+    }
+    if (patch.temperature === 'hot' || patch.temperature === 'warm' || patch.temperature === 'cold') {
+      next.temperature = patch.temperature;
+    } else if (patch.temperature === null || patch.temperature === '') {
+      next.temperature = null;
+    }
+    if (patch.flags && typeof patch.flags === 'object') {
+      next.flags = { ...(next.flags || {}), ...patch.flags };
+    }
+    if (patch.profileDirectory !== undefined) {
+      const normalizedProf = patch.profileDirectory
+        ? normalizeChromeProfileInput(String(patch.profileDirectory))
+        : '';
+      next.profileDirectory = normalizedProf || undefined;
+    }
+    if (patch.toggleAccessedToday === true) {
+      const toggled = toggleAccessedToday(
+        {
+          id: next.id,
+          name: next.name || 'PWA',
+          url: next.url || '',
+          category: next.category || 'Geral',
+          notes: next.notes || '',
+          lastAccessedDate: next.lastAccessedDate || null,
+          accessLogs: next.accessLogs,
+          accessHistory: next.accessHistory,
+          accessCount: next.accessCount || 0,
+          profileDirectory: next.profileDirectory,
+          createdAt: next.createdAt || new Date().toISOString(),
+        },
+        getTodayString()
+      );
+      next.lastAccessedDate = toggled.lastAccessedDate;
+      next.accessLogs = toggled.accessLogs;
+      next.accessHistory = toggled.accessHistory;
+      next.accessCount = toggled.accessCount;
+    } else if (patch.markAccessedToday === true) {
+      const marked = markAsAccessed(
+        {
+          id: next.id,
+          name: next.name || 'PWA',
+          url: next.url || '',
+          category: next.category || 'Geral',
+          notes: next.notes || '',
+          lastAccessedDate: next.lastAccessedDate || null,
+          accessLogs: next.accessLogs,
+          accessHistory: next.accessHistory,
+          accessCount: next.accessCount || 0,
+          profileDirectory: next.profileDirectory,
+          createdAt: next.createdAt || new Date().toISOString(),
+        },
+        new Date(),
+        getTodayString()
+      );
+      next.lastAccessedDate = marked.lastAccessedDate;
+      next.accessLogs = marked.accessLogs;
+      next.accessHistory = marked.accessHistory;
+      next.accessCount = marked.accessCount;
+    } else if (patch.markAccessedToday === false) {
+      next.lastAccessedDate = null;
+    }
+
+    next.updatedAt = new Date().toISOString();
+    db.pwas[id] = next;
+
+    // Reflect metadata edits (name, url, icon) into active sessions WITHOUT changing session profileDirectory
+    if (db.workSessions) {
+      for (const sid of Object.keys(db.workSessions)) {
+        const ws = db.workSessions[sid];
+        if (ws && ws.status === 'active') {
+          db.workSessions[sid] = syncItemEditsIntoSession(ws, {
+            id,
+            name: next.name,
+            url: next.url,
+            icon: next.icon,
+          });
+        }
+      }
+    }
+
+    saveServerDb(db);
+    broadcastHubEvent('pwa_updated', { id, item: next });
+    return res.json({ success: true, item: next });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/folders & DELETE /api/folders/:id - Folder CRUD for Work Page / Floating Menu sync
+app.post('/api/folders', (req, res) => {
+  try {
+    const { name, parentId, color } = req.body || {};
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    if (!cleanName) {
+      return res.status(400).json({ success: false, error: 'Nome da pasta obrigatório' });
+    }
+    const db = getDb();
+    const folder: ServerPWAFolder = {
+      id: `folder_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      color: typeof color === 'string' ? color : 'emerald',
+      parentId: parentId ? String(parentId) : null,
+      createdAt: new Date().toISOString(),
+    };
+    db.folders.push(folder);
+    saveServerDb(db);
+    broadcastHubEvent('folders_updated', { folders: db.folders });
+    return res.json({ success: true, folder, folders: db.folders });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.delete('/api/folders/:id', (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const db = getDb();
+    db.folders = db.folders.filter((f) => f.id !== id);
+    for (const pwaId of Object.keys(db.pwas)) {
+      if (db.pwas[pwaId].folderId === id) {
+        db.pwas[pwaId] = { ...db.pwas[pwaId], folderId: null, updatedAt: new Date().toISOString() };
+      }
+    }
+    saveServerDb(db);
+    broadcastHubEvent('folders_updated', { folders: db.folders });
+    return res.json({ success: true, folders: db.folders });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
   }
 });
 
@@ -2485,6 +2788,298 @@ app.post('/api/updater/apply', async (_req, res) => {
   }
 });
 
+// =============================================================================
+// Sequential Navigation Work Sessions & Extension Config / Helper API
+// =============================================================================
+
+app.get('/api/extension/status', (_req, res) => {
+  const hasExtensionFiles =
+    fs.existsSync(path.join(EXTENSION_DIR, 'manifest.json')) &&
+    fs.existsSync(path.join(EXTENSION_DIR, 'background.js'));
+  return res.json({
+    success: true,
+    hasExtensionFiles,
+    extensionPath: EXTENSION_DIR,
+    canLaunchNative: getLinuxLaunchCapability().canLaunchNative,
+  });
+});
+
+app.get('/api/extension/config', (_req, res) => {
+  const db = getDb();
+  const config = migrateExtensionConfig(db.extensionConfig);
+  db.extensionConfig = config;
+  return res.json({ success: true, config });
+});
+
+app.put('/api/extension/config', (req, res) => {
+  try {
+    const db = getDb();
+    const incoming = req.body?.config || req.body || {};
+    const merged = migrateExtensionConfig({
+      ...(db.extensionConfig || {}),
+      ...incoming,
+      orientation: {
+        ...(db.extensionConfig?.orientation || {}),
+        ...(incoming.orientation || {}),
+      },
+      antipopup: {
+        ...(db.extensionConfig?.antipopup || {}),
+        ...(incoming.antipopup || {}),
+      },
+    });
+    db.extensionConfig = merged;
+    saveServerDb(db);
+    broadcastHubEvent('extension_config_updated', { config: merged });
+    return res.json({ success: true, config: merged });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.get('/api/work-sessions/active', (_req, res) => {
+  const db = getDb();
+  const sessions = Object.values(db.workSessions || {}).filter((s) => s && s.status === 'active');
+  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return res.json({ success: true, session: sessions[0] || null, sessions });
+});
+
+app.get('/api/work-sessions/:id', (req, res) => {
+  const db = getDb();
+  const id = String(req.params.id || '').trim();
+  const session = db.workSessions?.[id];
+  if (!session) {
+    return res.status(404).json({ success: false, error: 'Sessão de trabalho não encontrada.' });
+  }
+  return res.json({ success: true, session });
+});
+
+app.post('/api/work-sessions', async (req, res) => {
+  try {
+    const db = getDb();
+    const { items: rawItems, pwaIds, openWindow = true } = req.body || {};
+
+    let selectedItems: PWAItem[] = [];
+    if (Array.isArray(rawItems) && rawItems.length > 0) {
+      selectedItems = rawItems as PWAItem[];
+    } else if (Array.isArray(pwaIds) && pwaIds.length > 0) {
+      selectedItems = pwaIds
+        .map((id: string) => db.pwas[id])
+        .filter(Boolean) as unknown as PWAItem[];
+    }
+
+    const validation = validateSessionSingleProfile(selectedItems);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error,
+        profilesFound: validation.profilesFound,
+      });
+    }
+
+    // Ensure selected items exist in server db so Floating Menu / Work Page can edit every property
+    for (const it of selectedItems) {
+      if (it?.id && !db.pwas[it.id]) {
+        db.pwas[it.id] = {
+          id: it.id,
+          name: it.name,
+          url: it.url,
+          icon: it.icon,
+          category: it.category || 'Geral',
+          group: it.group || it.category || 'Geral',
+          folderId: it.folderId ?? null,
+          notes: it.notes || '',
+          rating: it.rating ?? 0,
+          pinned: Boolean(it.pinned),
+          temperature: it.temperature ?? null,
+          profileDirectory: it.profileDirectory || validation.profileDirectory,
+          lastAccessedDate: it.lastAccessedDate ?? null,
+          accessLogs: it.accessLogs,
+          accessHistory: it.accessHistory,
+          accessCount: it.accessCount || 0,
+          createdAt: it.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }
+
+    const resolvedProfile =
+      process.platform === 'linux'
+        ? resolveInstalledChromeProfileDirectory(validation.profileDirectory) || validation.profileDirectory
+        : validation.profileDirectory;
+
+    const session = createWorkSessionState(selectedItems, {
+      profileOverride: resolvedProfile,
+    });
+    if (!db.workSessions) db.workSessions = {};
+    db.workSessions[session.id] = session;
+    saveServerDb(db);
+
+    const localPort = req.socket?.localPort || PORT;
+    const workPagePath = `/?workSession=${encodeURIComponent(session.id)}`;
+    const workPageUrl = `http://127.0.0.1:${localPort}${workPagePath}`;
+
+    let launchedNative = false;
+    if (openWindow && process.platform === 'linux') {
+      const { hasChrome, installedChromePaths } = getLinuxLaunchCapability();
+      if (hasChrome) {
+        const hasExt = fs.existsSync(path.join(EXTENSION_DIR, 'manifest.json'));
+        const cmds = buildWorkSessionChromeCommands({
+          workPageUrl,
+          profileDirectory: session.profileDirectory,
+          extensionDir: hasExt ? EXTENSION_DIR : undefined,
+          chromeBinaries: installedChromePaths.slice(0, 2),
+        });
+        if (cmds.length > 0) {
+          launchedNative = await spawnLaunchCandidatesDirect(cmds.slice(0, 4), buildDesktopEnv());
+        }
+      }
+    }
+
+    broadcastHubEvent('work_session_updated', { session });
+    return res.json({
+      success: true,
+      session,
+      workPagePath,
+      workPageUrl,
+      launchedNative,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/work-sessions/:id/bind-window', (req, res) => {
+  const db = getDb();
+  const id = String(req.params.id || '').trim();
+  const existing = db.workSessions?.[id];
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
+  }
+  const updated: WorkSession = {
+    ...existing,
+    windowId: typeof req.body?.windowId === 'number' ? req.body.windowId : existing.windowId,
+    tabId: typeof req.body?.tabId === 'number' ? req.body.tabId : existing.tabId,
+    updatedAt: new Date().toISOString(),
+  };
+  db.workSessions![id] = updated;
+  saveServerDb(db);
+  return res.json({ success: true, session: updated });
+});
+
+app.post('/api/work-sessions/:id/navigate', (req, res) => {
+  const db = getDb();
+  const id = String(req.params.id || '').trim();
+  const existing = db.workSessions?.[id];
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
+  }
+  const action = req.body?.action as 'start' | 'next' | 'prev' | 'jump' | 'list';
+  const index = typeof req.body?.index === 'number' ? req.body.index : undefined;
+  const nav = navigateWorkSession(existing, action || 'start', index);
+  db.workSessions![id] = nav.session;
+  saveServerDb(db);
+  broadcastHubEvent('work_session_updated', { session: nav.session });
+  return res.json({
+    success: true,
+    session: nav.session,
+    targetItem: nav.targetItem,
+    changed: nav.changed,
+  });
+});
+
+app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
+  const db = getDb();
+  const id = String(req.params.id || '').trim();
+  const existing = db.workSessions?.[id];
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
+  }
+
+  const { pwaId, index, ok, finalUrl, errorMessage } = req.body || {};
+  const now = new Date();
+  const recorded = recordWorkSessionNavigation(existing, {
+    pwaId,
+    index: typeof index === 'number' ? index : undefined,
+    ok: Boolean(ok),
+    finalUrl: typeof finalUrl === 'string' ? finalUrl : undefined,
+    errorMessage: typeof errorMessage === 'string' ? errorMessage : undefined,
+    now,
+  });
+  db.workSessions![id] = recorded.session;
+
+  let updatedPwa: ServerPWAState | null = null;
+  if (recorded.shouldMarkAccessed && recorded.matchedItem) {
+    const targetPwaId = recorded.matchedItem.pwaId;
+    const stored = db.pwas[targetPwaId];
+    const today = getTodayString(now);
+    const baseItem: PWAItem = {
+      id: targetPwaId,
+      name: stored?.name || recorded.matchedItem.name,
+      url: stored?.url || recorded.matchedItem.url,
+      category: stored?.category || 'Geral',
+      group: stored?.group || stored?.category || 'Geral',
+      notes: stored?.notes || '',
+      lastAccessedDate: stored?.lastAccessedDate || null,
+      accessLogs: stored?.accessLogs,
+      accessHistory: stored?.accessHistory,
+      accessCount: stored?.accessCount || 0,
+      profileDirectory: stored?.profileDirectory || existing.profileDirectory,
+      createdAt: stored?.createdAt || now.toISOString(),
+    };
+
+    const marked = markAsAccessed(baseItem, now, today);
+    if (marked.accessHistory && marked.accessHistory[0]) {
+      marked.accessHistory[0] = {
+        ...marked.accessHistory[0],
+        visitedUrl: finalUrl || baseItem.url,
+        profileDirectory: existing.profileDirectory,
+      };
+    }
+
+    updatedPwa = {
+      ...(stored || {}),
+      id: targetPwaId,
+      name: baseItem.name,
+      url: baseItem.url,
+      profileDirectory: stored?.profileDirectory || existing.profileDirectory,
+      lastAccessedDate: marked.lastAccessedDate,
+      accessLogs: marked.accessLogs,
+      accessHistory: marked.accessHistory,
+      accessCount: marked.accessCount,
+      updatedAt: now.toISOString(),
+    };
+    db.pwas[targetPwaId] = updatedPwa;
+  }
+
+  saveServerDb(db);
+  broadcastHubEvent('work_session_updated', { session: recorded.session, updatedPwa });
+  if (updatedPwa) {
+    broadcastHubEvent('pwa_updated', { id: updatedPwa.id, item: updatedPwa });
+  }
+
+  return res.json({
+    success: true,
+    session: recorded.session,
+    matchedItem: recorded.matchedItem,
+    markedAccessed: recorded.shouldMarkAccessed,
+    item: updatedPwa,
+  });
+});
+
+app.post('/api/work-sessions/:id/end', (req, res) => {
+  const db = getDb();
+  const id = String(req.params.id || '').trim();
+  const existing = db.workSessions?.[id];
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
+  }
+  const ended = endWorkSessionState(existing);
+  db.workSessions![id] = ended;
+  saveServerDb(db);
+  broadcastHubEvent('work_session_updated', { session: ended });
+  return res.json({ success: true, session: ended, keepPageOpen: true });
+});
+
 // Setup Vite middleware in dev or static files in production
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
@@ -2508,4 +3103,7 @@ async function startServer() {
   });
 }
 
-startServer();
+if (process.env.HUBPWA_NO_LISTEN !== '1') {
+  startServer();
+}
+

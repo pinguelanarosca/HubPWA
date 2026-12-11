@@ -7,6 +7,7 @@ import { PWAFlagsControl } from './PWAFlagsControl';
 import { isAccessedToday, formatAccessLogDash, formatChromeProfileDisplay } from '../utils/pwaLogic';
 import { getGroupTheme } from '../utils/groupLogic';
 import { flattenFoldersHierarchy } from '../utils/folderLogic';
+import { getTemperatureDisplay } from '../utils/workSessionLogic';
 import { Check, CheckCircle2, Clock, MoreVertical, Edit2, Trash2, Folder, ExternalLink, RotateCw, Upload, FolderInput, ChevronRight, User, Copy, History } from 'lucide-react';
 
 interface CardsViewProps {
@@ -101,6 +102,7 @@ export const CardsView: React.FC<CardsViewProps> = React.memo(({
     const groupTheme = getGroupTheme(grpName, groupColors);
     const assignedFolder = item.folderId ? folderMap.get(item.folderId) : null;
     const chromeProfile = formatChromeProfileDisplay(item);
+    const tempBadge = getTemperatureDisplay(item.temperature);
 
     return (
       <div
@@ -222,6 +224,14 @@ export const CardsView: React.FC<CardsViewProps> = React.memo(({
                 >
                   <User className="w-2.5 h-2.5 text-sky-400 shrink-0" />
                   <span className="truncate">{chromeProfile.badgeText}</span>
+                </span>
+              )}
+              {tempBadge && (
+                <span
+                  data-testid={`pwa-temp-badge-${item.id}`}
+                  className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold leading-none whitespace-nowrap ${tempBadge.colorClass}`}
+                >
+                  {tempBadge.label}
                 </span>
               )}
             </div>

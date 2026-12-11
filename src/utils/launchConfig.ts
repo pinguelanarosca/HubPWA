@@ -512,3 +512,61 @@ export function parseDirectSpawnCommand(
   };
 }
 
+export interface WorkSessionChromeLaunchOptions {
+  workPageUrl: string;
+  profileDirectory?: string;
+  extensionDir?: string;
+  chromeBinaries?: string[];
+  width?: number;
+  height?: number;
+}
+
+/**
+ * Builds direct Chrome command candidates for opening a dedicated Work Session browser window
+ * in the exact Chrome profile, loading the unified HubPWA helper extension when present.
+ */
+export function buildWorkSessionChromeCommands(options: WorkSessionChromeLaunchOptions): string[] {
+  const {
+    workPageUrl,
+    profileDirectory,
+    extensionDir,
+    chromeBinaries,
+    width = 1120,
+    height = 840,
+  } = options;
+
+  const cleanUrl = (workPageUrl || '').trim();
+  if (!cleanUrl) return [];
+
+  const bins =
+    Array.isArray(chromeBinaries) && chromeBinaries.length > 0
+      ? chromeBinaries
+      : ['google-chrome', 'google-chrome-stable', 'chromium-browser', 'chromium', 'chrome'];
+
+  const cleanProfile = (profileDirectory || '').trim();
+  const profileArg = cleanProfile ? `--profile-directory="${cleanProfile}"` : '';
+  const cleanExtDir = (extensionDir || '').trim();
+  const extArg = cleanExtDir
+    ? `--load-extension="${cleanExtDir}" --disable-extensions-except="${cleanExtDir}"`
+    : '';
+  const sizeArg = `--window-size=${width},${height}`;
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const push = (cmd: string) => {
+    const normalized = cmd.replace(/\s+/g, ' ').trim();
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    candidates.push(normalized);
+  };
+
+  for (const bin of bins) {
+    if (extArg) {
+      push(`${bin} ${profileArg} --new-window ${sizeArg} ${extArg} "${cleanUrl}" 2>/dev/null`);
+    }
+    push(`${bin} ${profileArg} --new-window ${sizeArg} "${cleanUrl}" 2>/dev/null`);
+  }
+
+  return candidates;
+}
+
