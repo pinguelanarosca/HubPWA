@@ -2400,11 +2400,19 @@ app.patch('/api/pwas/:id', (req, res) => {
       next.notes = patch.notes;
     }
     if (typeof patch.group === 'string' && patch.group.trim()) {
-      next.group = patch.group.trim();
-      next.category = patch.group.trim();
+      const cleanGroup = patch.group.trim();
+      next.group = cleanGroup;
+      next.category = cleanGroup;
+      if (Array.isArray(db.groups) && !db.groups.includes(cleanGroup)) {
+        db.groups.push(cleanGroup);
+      }
     } else if (typeof patch.category === 'string' && patch.category.trim()) {
-      next.category = patch.category.trim();
-      next.group = patch.category.trim();
+      const cleanCat = patch.category.trim();
+      next.category = cleanCat;
+      next.group = cleanCat;
+      if (Array.isArray(db.groups) && !db.groups.includes(cleanCat)) {
+        db.groups.push(cleanCat);
+      }
     }
     if (patch.folderId !== undefined) {
       next.folderId = patch.folderId ? String(patch.folderId) : null;
@@ -2479,17 +2487,38 @@ app.patch('/api/pwas/:id', (req, res) => {
     next.updatedAt = new Date().toISOString();
     db.pwas[id] = next;
 
-    // Reflect metadata edits (name, url, icon) into active sessions WITHOUT changing session profileDirectory
+    // Reflect metadata & status edits into active sessions WITHOUT changing session profileDirectory
     if (db.workSessions) {
+      const patchTouchedAccess =
+        patch.toggleAccessedToday === true ||
+        typeof patch.markAccessedToday === 'boolean' ||
+        patch.lastAccessedDate !== undefined;
+      const nowAccessedToday = isAccessedToday(next.lastAccessedDate, getTodayString());
+
       for (const sid of Object.keys(db.workSessions)) {
         const ws = db.workSessions[sid];
         if (ws && ws.status === 'active') {
-          db.workSessions[sid] = syncItemEditsIntoSession(ws, {
+          let updatedWs = syncItemEditsIntoSession(ws, {
             id,
             name: next.name,
             url: next.url,
             icon: next.icon,
           });
+          if (patchTouchedAccess) {
+            updatedWs = {
+              ...updatedWs,
+              items: updatedWs.items.map((it) =>
+                it.pwaId === id
+                  ? {
+                      ...it,
+                      status: nowAccessedToday ? 'accessed' : 'pending',
+                      lastVisitedAt: next.lastAccessedDate || undefined,
+                    }
+                  : it
+              ),
+            };
+          }
+          db.workSessions[sid] = updatedWs;
         }
       }
     }

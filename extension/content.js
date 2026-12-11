@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  // Skip duplicating UI inside the HubPWA web app itself (which renders the full React WorkPage & FloatingWorkMenu)
+  // Skip duplicating UI inside the HubPWA web app itself (which renders the full React WorkSessionPage top bar)
   var isHubAppPage =
     Boolean(document.getElementById('root')) &&
     (location.hostname === '127.0.0.1' ||
@@ -65,9 +65,13 @@
     return;
   }
 
-  // External site execution: Orientation + Antipopup + Persistent Floating Menu & Alt+Shift+O Panel
+  // External site execution: Orientation + Antipopup + Persistent Compact Work-Session Top Bar & Alt+Shift+O Panel
   var HOST_ID = 'hubpwa-ext-shadow-host';
   if (document.getElementById(HOST_ID)) return;
+
+  var TOP_BAR_HEIGHT = 44;
+  var prevBodyMarginTop = null;
+  var topOffsetApplied = false;
 
   var state = {
     hubOrigin: 'http://127.0.0.1:3030',
@@ -76,14 +80,17 @@
     tabOrientation: { effectiveMode: 'normal', touchEmulation: true, autoRestoredForPG: false, providerFamily: 'lobby' },
     pwasMap: {},
     folders: [],
+    groups: [],
     profiles: [],
+    iconDataUrl: '',
     menuExpanded: false,
-    drawerSection: null, // 'nav' | 'access' | 'edit' | 'folders' | 'org' | 'ext' | null
+    drawerSection: 'edit', // 'edit' | 'folders' | 'org' | 'access' | 'ext'
     panelVisible: false,
-    panelSection: null, // 'orientation' | 'antipopup' | 'actions' | null
+    panelSection: null, // 'orientation' | 'antipopup' | null
     pickerActive: false,
     blockedCount: 0,
     recentThumbnails: [],
+    saveFeedback: '',
   };
 
   var undoStack = HubPWAAntiPopupCore.createUndoStack(30);
@@ -99,27 +106,46 @@
 
   var styleEl = document.createElement('style');
   styleEl.textContent = [
-    ':host { all: initial; font-family: system-ui, -apple-system, sans-serif; color: #f5f5f5; }',
+    ':host { all: initial; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #f5f5f5; }',
     '* { box-sizing: border-box; }',
-    '.hp-fab { position: fixed; pointer-events: auto; height: 40px; padding: 0 12px; border-radius: 12px; background: #12151c; border: 1.5px solid rgba(52,211,153,0.65); color: #34d399; display: flex; align-items: center; gap: 6px; cursor: grab; box-shadow: 0 10px 28px rgba(0,0,0,0.55); font-weight: 700; font-size: 12px; user-select: none; }',
-    '.hp-fab:hover { border-color: #34d399; background: #171c26; }',
-    '.hp-drawer { position: fixed; pointer-events: auto; width: 320px; max-width: calc(100vw - 24px); max-height: 78vh; overflow-y: auto; background: #121318; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.75); padding: 6px 0; font-size: 12px; color: #e5e5e5; }',
+    '.hp-topbar { position: fixed; top: 0; left: 0; right: 0; height: 44px; pointer-events: auto; background: rgba(13, 14, 18, 0.97); backdrop-filter: blur(10px); border-bottom: 1px solid rgba(255,255,255,0.12); box-shadow: 0 6px 24px rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 12px; font-size: 12px; color: #f3f4f6; }',
+    '.hp-top-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }',
+    '.hp-top-right { display: flex; align-items: center; gap: 6px; shrink: 0; flex-shrink: 0; }',
+    '.hp-icon-box { width: 26px; height: 26px; border-radius: 7px; background: #181b24; border: 1px solid rgba(255,255,255,0.12); display: flex; align-items: center; justify-content: center; overflow: hidden; flex-shrink: 0; font-weight: 700; font-size: 11px; color: #34d399; }',
+    '.hp-icon-box img { width: 100%; height: 100%; object-fit: cover; display: block; }',
+    '.hp-title-wrap { min-width: 0; display: flex; flex-direction: column; line-height: 1.15; }',
+    '.hp-title { font-weight: 700; font-size: 12px; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 210px; }',
+    '.hp-domain { font-size: 10px; color: #9ca3af; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 210px; }',
+    '.hp-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; white-space: nowrap; border: 1px solid transparent; }',
+    '.hp-pill-profile { background: rgba(14,165,233,0.14); border-color: rgba(56,189,248,0.35); color: #7dd3fc; }',
+    '.hp-pill-counter { background: rgba(16,185,129,0.12); border-color: rgba(52,211,153,0.35); color: #6ee7b7; font-family: ui-monospace, monospace; font-weight: 700; }',
+    '.hp-pill-accessed { background: rgba(16,185,129,0.15); border-color: rgba(52,211,153,0.35); color: #6ee7b7; }',
+    '.hp-pill-pending { background: rgba(244,63,94,0.15); border-color: rgba(251,113,133,0.35); color: #fda4af; }',
+    '.hp-pill-failed { background: rgba(245,158,11,0.15); border-color: rgba(251,191,36,0.35); color: #fcd34d; }',
+    '.hp-last-access { font-size: 10.5px; color: #9ca3af; white-space: nowrap; font-family: ui-monospace, monospace; }',
+    '.hp-btn { background: #1a1e28; border: 1px solid rgba(255,255,255,0.12); color: #e5e7eb; border-radius: 6px; padding: 0 9px; height: 28px; font-size: 11px; cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }',
+    '.hp-btn:hover { background: #262c3a; color: #fff; }',
+    '.hp-btn-primary { background: #34d399; color: #090b0f; border-color: #34d399; font-weight: 700; }',
+    '.hp-btn-primary:hover { background: #6ee7b7; color: #090b0f; }',
+    '.hp-btn-sky { background: rgba(14,165,233,0.16); border-color: rgba(56,189,248,0.38); color: #7dd3fc; }',
+    '.hp-btn-sky:hover { background: rgba(14,165,233,0.28); color: #e0f2fe; }',
+    '.hp-btn-danger { background: rgba(244,63,94,0.15); border-color: rgba(244,63,94,0.42); color: #fda4af; }',
+    '.hp-btn-danger:hover { background: rgba(244,63,94,0.28); color: #fff; }',
+    '.hp-btn-sm { height: 24px; padding: 0 7px; font-size: 10.5px; }',
+    '.hp-drawer { position: fixed; top: 48px; right: 12px; pointer-events: auto; width: 356px; max-width: calc(100vw - 24px); max-height: calc(100vh - 60px); overflow-y: auto; background: #121318; border: 1px solid rgba(255,255,255,0.14); border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.8); padding: 6px 0; font-size: 12px; color: #e5e5e5; }',
     '.hp-panel { position: fixed; right: 16px; bottom: 16px; pointer-events: auto; width: 300px; max-width: calc(100vw - 24px); background: #121318; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; box-shadow: 0 18px 45px rgba(0,0,0,0.75); padding: 6px 0; font-size: 12px; color: #e5e5e5; }',
     '.hp-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px 8px; border-bottom: 1px solid rgba(255,255,255,0.08); }',
     '.hp-acc-btn { width: 100%; background: transparent; border: none; border-bottom: 1px solid rgba(255,255,255,0.06); color: #f5f5f5; padding: 8px 12px; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; cursor: pointer; text-align: left; }',
     '.hp-acc-btn:hover { background: rgba(255,255,255,0.05); }',
-    '.hp-acc-body { padding: 8px 12px 10px; background: rgba(12,13,17,0.7); border-bottom: 1px solid rgba(255,255,255,0.06); }',
+    '.hp-acc-body { padding: 8px 12px 10px; background: rgba(12,13,17,0.72); border-bottom: 1px solid rgba(255,255,255,0.06); }',
     '.hp-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }',
     '.hp-row:last-child { margin-bottom: 0; }',
-    '.hp-btn { background: #1b1f29; border: 1px solid rgba(255,255,255,0.12); color: #e5e5e5; border-radius: 6px; padding: 5px 8px; font-size: 11px; cursor: pointer; font-weight: 600; }',
-    '.hp-btn:hover { background: #262b38; color: #fff; }',
-    '.hp-btn-primary { background: #34d399; color: #090b0f; border-color: #34d399; }',
-    '.hp-btn-primary:hover { background: #6ee7b7; }',
-    '.hp-btn-danger { background: rgba(244,63,94,0.14); border-color: rgba(244,63,94,0.45); color: #fda4af; }',
     '.hp-input, .hp-select, .hp-textarea { width: 100%; background: #0a0b0f; border: 1px solid rgba(255,255,255,0.12); color: #f5f5f5; border-radius: 6px; padding: 5px 8px; font-size: 11px; margin-top: 3px; }',
     '.hp-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: #9ca3af; font-weight: 700; display: block; margin-top: 6px; }',
+    '.hp-feedback { margin: 6px 12px; padding: 5px 8px; border-radius: 6px; background: rgba(16,185,129,0.15); border: 1px solid rgba(52,211,153,0.35); color: #6ee7b7; font-size: 11px; }',
     '.hp-thumbs { position: fixed; left: 16px; bottom: 16px; pointer-events: auto; display: flex; flex-direction: column; gap: 6px; max-width: 260px; }',
     '.hp-thumb { background: rgba(17,19,25,0.95); border: 1px solid rgba(244,63,94,0.45); border-radius: 8px; padding: 7px 9px; font-size: 11px; display: flex; align-items: center; justify-content: space-between; gap: 8px; box-shadow: 0 8px 20px rgba(0,0,0,0.55); }',
+    '@media (max-width: 960px) { .hp-last-access { display: none; } .hp-title { max-width: 120px; } .hp-domain { max-width: 120px; } }',
   ].join('\n');
   shadow.appendChild(styleEl);
 
@@ -132,6 +158,110 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  function getTodayLocalStr() {
+    var d = new Date();
+    var y = d.getFullYear();
+    var m = String(d.getMonth() + 1).padStart(2, '0');
+    var day = String(d.getDate()).padStart(2, '0');
+    return y + '-' + m + '-' + day;
+  }
+
+  function isAccessedDateToday(dateStr) {
+    if (!dateStr) return false;
+    var clean = String(dateStr).trim();
+    if (!clean || clean === 'null' || clean === 'undefined') return false;
+    var today = getTodayLocalStr();
+    if (clean.indexOf(today) === 0) return true;
+    var parsed = new Date(clean);
+    if (!isNaN(parsed.getTime())) {
+      var local =
+        parsed.getFullYear() +
+        '-' +
+        String(parsed.getMonth() + 1).padStart(2, '0') +
+        '-' +
+        String(parsed.getDate()).padStart(2, '0');
+      if (local === today) return true;
+    }
+    return false;
+  }
+
+  function formatLastAccessDash(dateInput) {
+    if (!dateInput || !String(dateInput).trim()) return '- Sem registro -';
+    var raw = String(dateInput).trim();
+    var m = '';
+    var d = '';
+    var hh = '00';
+    var mm = '00';
+    if (raw.indexOf('T') !== -1) {
+      var parts = raw.split('T');
+      var dPieces = (parts[0] || '').split('-');
+      if (dPieces.length === 3) {
+        m = dPieces[1];
+        d = dPieces[2];
+      }
+      var cleanT = (parts[1] || '').replace(/Z|[-+].*$/, '');
+      var tPieces = cleanT.split(':');
+      if (tPieces.length >= 2) {
+        hh = tPieces[0].padStart(2, '0');
+        mm = tPieces[1].padStart(2, '0');
+      }
+    }
+    if (!d || !m) {
+      var parsed = new Date(raw);
+      if (!isNaN(parsed.getTime())) {
+        m = String(parsed.getMonth() + 1).padStart(2, '0');
+        d = String(parsed.getDate()).padStart(2, '0');
+        hh = String(parsed.getHours()).padStart(2, '0');
+        mm = String(parsed.getMinutes()).padStart(2, '0');
+      }
+    }
+    if (!d || !m) return '- Sem registro -';
+    return d + '/' + m + ' - ' + hh + ':' + mm;
+  }
+
+  function getCleanDomainStr(rawUrl) {
+    try {
+      var u = new URL(String(rawUrl || '').indexOf('http') === 0 ? rawUrl : 'https://' + rawUrl);
+      return u.hostname.replace(/^www\./, '');
+    } catch (_e) {
+      return String(rawUrl || '');
+    }
+  }
+
+  function formatProfileBadge(dir) {
+    if (!dir) return 'Default';
+    var m = /^Profile\s+(\d+)$/i.exec(String(dir).trim());
+    if (m) return 'Perfil ' + m[1];
+    return String(dir);
+  }
+
+  function getDailyFlagState(pwa, key) {
+    var flags = (pwa && pwa.flags) || {};
+    var today = getTodayLocalStr();
+    var dateField = key === 'com' ? 'comDate' : key === 'rb' ? 'rbDate' : 'bonDate';
+    var stateField = key === 'com' ? 'comState' : key === 'rb' ? 'rbState' : 'bonState';
+    if (flags[dateField] !== today) return null;
+    if (flags[stateField] === 'check' || flags[stateField] === 'x') return flags[stateField];
+    return null;
+  }
+
+  function syncBodyTopOffset(shouldShow) {
+    if (!document.body) return;
+    if (shouldShow && !document.fullscreenElement) {
+      if (!topOffsetApplied) {
+        prevBodyMarginTop = document.body.style.marginTop || '';
+        document.body.style.marginTop = TOP_BAR_HEIGHT + 'px';
+        document.documentElement.style.scrollPaddingTop = (TOP_BAR_HEIGHT + 4) + 'px';
+        topOffsetApplied = true;
+      }
+    } else if (topOffsetApplied) {
+      document.body.style.marginTop = prevBodyMarginTop || '';
+      document.documentElement.style.scrollPaddingTop = '';
+      prevBodyMarginTop = null;
+      topOffsetApplied = false;
+    }
   }
 
   function sendBg(payload) {
@@ -147,23 +277,46 @@
     });
   }
 
-  async function refreshHubMetadata() {
-    var stRes = await sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/state' });
-    if (stRes && stRes.ok && stRes.data) {
-      if (Array.isArray(stRes.data.pwas)) {
-        var map = {};
-        stRes.data.pwas.forEach(function (it) {
-          if (it && it.id) map[it.id] = it;
-        });
-        state.pwasMap = map;
-      }
-      if (Array.isArray(stRes.data.folders)) {
-        state.folders = stRes.data.folders;
-      }
+  function applyHubStatePayload(data) {
+    if (!data) return;
+    if (Array.isArray(data.pwas)) {
+      var map = {};
+      data.pwas.forEach(function (it) {
+        if (it && it.id) map[it.id] = it;
+      });
+      state.pwasMap = map;
     }
-    var profRes = await sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/chrome-profiles' });
-    if (profRes && profRes.ok && profRes.data && Array.isArray(profRes.data.profiles)) {
-      state.profiles = profRes.data.profiles;
+    if (Array.isArray(data.folders)) {
+      state.folders = data.folders;
+    }
+    if (Array.isArray(data.groups)) {
+      state.groups = data.groups;
+    }
+  }
+
+  async function refreshHubMetadata() {
+    var curBefore = getCurrentSessionItem();
+    var res = await Promise.all([
+      sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/state' }),
+      sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/chrome-profiles' }),
+      state.session
+        ? sendBg({ type: 'HUBPWA_API_FETCH', path: '/api/work-sessions/' + encodeURIComponent(state.session.id) })
+        : Promise.resolve(null),
+    ]);
+    if (res[0] && res[0].ok && res[0].data) applyHubStatePayload(res[0].data);
+    if (res[1] && res[1].ok && res[1].data && Array.isArray(res[1].data.profiles)) {
+      state.profiles = res[1].data.profiles;
+    }
+    if (res[2] && res[2].ok && res[2].data && res[2].data.session) {
+      state.session = res[2].data.session;
+    }
+    var curAfter = getCurrentSessionItem();
+    var pwaAfter = curAfter ? state.pwasMap[curAfter.pwaId] || curAfter : null;
+    if (pwaAfter && pwaAfter.icon && (!curBefore || curAfter.pwaId !== curBefore.pwaId || !state.iconDataUrl)) {
+      var iconRes = await sendBg({ type: 'HUBPWA_FETCH_ICON', iconUrl: pwaAfter.icon });
+      if (iconRes && iconRes.ok && iconRes.iconDataUrl) {
+        state.iconDataUrl = iconRes.iconDataUrl;
+      }
     }
     renderUI();
   }
@@ -415,7 +568,18 @@
     return state.session.items[idx];
   }
 
-  async function patchCurrentPWA(patch) {
+  function showSaveMessage(msg) {
+    state.saveFeedback = msg;
+    renderUI();
+    setTimeout(function () {
+      if (state.saveFeedback === msg) {
+        state.saveFeedback = '';
+        renderUI();
+      }
+    }, 2200);
+  }
+
+  async function patchCurrentPWA(patch, feedbackText) {
     var cur = getCurrentSessionItem();
     if (!cur) return;
     var res = await sendBg({
@@ -430,288 +594,470 @@
     if (res && res.ok && res.data && res.data.item) {
       state.pwasMap[cur.pwaId] = res.data.item;
       if (patch.name) cur.name = res.data.item.name;
-      renderUI();
+      if (patch.url) cur.url = res.data.item.url;
+      if (patch.group && state.groups.indexOf(patch.group) === -1) {
+        state.groups.push(patch.group);
+      }
+      if (feedbackText) showSaveMessage(feedbackText);
+      else renderUI();
     }
   }
 
   function renderUI() {
     uiRoot.innerHTML = '';
-    var pos = (state.config && state.config.floatingMenuPosition) || { x: 24, y: 84 };
-    var leftPx = Math.max(8, Math.min(window.innerWidth - 64, Number(pos.x) || 24));
-    var topPx = Math.max(8, Math.min(window.innerHeight - 64, Number(pos.y) || 84));
+    var hasActiveSession = Boolean(state.session && state.session.status === 'active');
+    syncBodyTopOffset(hasActiveSession);
 
-    // 1. Minimalist Collapsed Floating Trigger
-    var fab = document.createElement('button');
-    fab.type = 'button';
-    fab.className = 'hp-fab';
-    fab.title = 'Menu flutuante HubPWA (arraste ou clique para expandir)';
-    fab.style.left = leftPx + 'px';
-    fab.style.top = topPx + 'px';
-    var counterStr = state.session
-      ? String((state.session.currentIndex >= 0 ? state.session.currentIndex + 1 : 0)) + '/' + String(state.session.items.length)
-      : 'Hub';
-    fab.innerHTML = '<span>' + escapeHtml(counterStr) + '</span><span>▾</span>';
-
-    var dragState = { active: false, moved: false, startX: 0, startY: 0, origX: leftPx, origY: topPx };
-    fab.addEventListener('mousedown', function (e) {
-      dragState = { active: true, moved: false, startX: e.clientX, startY: e.clientY, origX: leftPx, origY: topPx };
-      function onMove(ev) {
-        if (!dragState.active) return;
-        var dx = ev.clientX - dragState.startX;
-        var dy = ev.clientY - dragState.startY;
-        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragState.moved = true;
-        var nx = Math.max(8, Math.min(window.innerWidth - 64, dragState.origX + dx));
-        var ny = Math.max(8, Math.min(window.innerHeight - 64, dragState.origY + dy));
-        fab.style.left = nx + 'px';
-        fab.style.top = ny + 'px';
-      }
-      function onUp() {
-        document.removeEventListener('mousemove', onMove);
-        document.removeEventListener('mouseup', onUp);
-        dragState.active = false;
-        if (dragState.moved && state.config) {
-          state.config.floatingMenuPosition = {
-            x: parseInt(fab.style.left, 10) || 24,
-            y: parseInt(fab.style.top, 10) || 84,
-          };
-          sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config });
-        } else {
-          state.menuExpanded = !state.menuExpanded;
-          if (state.menuExpanded) {
-            void refreshHubMetadata();
-          }
-          renderUI();
-        }
-      }
-      document.addEventListener('mousemove', onMove);
-      document.addEventListener('mouseup', onUp);
-    });
-    uiRoot.appendChild(fab);
-
-    // 2. Expanded Floating Drawer with Expandable Menus (all collapsed by default)
-    if (state.menuExpanded) {
-      var drawer = document.createElement('div');
-      drawer.className = 'hp-drawer';
-      drawer.style.left = Math.min(leftPx, Math.max(12, window.innerWidth - 336)) + 'px';
-      drawer.style.top = Math.min(topPx + 48, Math.max(12, window.innerHeight - 440)) + 'px';
-
+    // 1. Fixed, Compact, Persistent Top Bar across domains whenever Work Session is active
+    if (hasActiveSession && !document.fullscreenElement) {
       var curItem = getCurrentSessionItem();
       var pwaData = curItem ? state.pwasMap[curItem.pwaId] || curItem : null;
-      var totalItems = state.session ? state.session.items.length : 0;
-      var posIdx = state.session && state.session.currentIndex >= 0 ? state.session.currentIndex + 1 : 0;
-      var paused = Boolean(state.config && state.config.antipopup && state.config.antipopup.paused);
+      var totalItems = state.session.items.length;
+      var posIdx = state.session.currentIndex >= 0 ? state.session.currentIndex + 1 : 0;
+      var displayName = (pwaData && pwaData.name) || (curItem && curItem.name) || 'Sessão de Trabalho';
+      var displayUrl = (pwaData && pwaData.url) || (curItem && curItem.url) || location.href;
+      var domainText = getCleanDomainStr(displayUrl);
+      var profileText = formatProfileBadge(state.session.profileDirectory);
+      var accessedToday = Boolean(
+        (pwaData && isAccessedDateToday(pwaData.lastAccessedDate)) ||
+          (curItem && curItem.status === 'accessed')
+      );
+      var statusCls = accessedToday
+        ? 'hp-pill hp-pill-accessed'
+        : curItem && curItem.status === 'failed'
+        ? 'hp-pill hp-pill-failed'
+        : 'hp-pill hp-pill-pending';
+      var statusLabel = accessedToday
+        ? 'Acessada'
+        : curItem && curItem.status === 'failed'
+        ? 'Falhou'
+        : 'Pendente';
+      var effectiveLastAccess =
+        pwaData && pwaData.lastAccessedDate !== undefined
+          ? pwaData.lastAccessedDate
+          : curItem && curItem.status === 'accessed'
+          ? curItem.lastVisitedAt || null
+          : null;
+      var lastAccessStr = formatLastAccessDash(effectiveLastAccess);
+      var initials = String(displayName || 'P').trim().slice(0, 2).toUpperCase();
+      var iconHtml = state.iconDataUrl
+        ? '<img src="' + escapeHtml(state.iconDataUrl) + '" alt="" />'
+        : escapeHtml(initials);
 
-      var folderOptions = '<option value="">Sem Pasta (Raiz)</option>' +
-        state.folders.map(function (f) {
-          return '<option value="' + escapeHtml(f.id) + '"' + (pwaData && pwaData.folderId === f.id ? ' selected' : '') + '>' + escapeHtml(f.name) + '</option>';
-        }).join('');
+      var topbar = document.createElement('header');
+      topbar.className = 'hp-topbar';
+      topbar.setAttribute('data-testid', 'work-session-persistent-topbar');
+      topbar.innerHTML =
+        '<div class="hp-top-left">' +
+        '<div class="hp-icon-box">' + iconHtml + '</div>' +
+        '<div class="hp-title-wrap">' +
+        '<span class="hp-title">' + escapeHtml(displayName) + '</span>' +
+        '<span class="hp-domain">' + escapeHtml(domainText) + '</span>' +
+        '</div>' +
+        '<span class="hp-pill hp-pill-profile">' + escapeHtml(profileText) + '</span>' +
+        '<span class="hp-pill hp-pill-counter" data-testid="work-session-counter">' + posIdx + '/' + totalItems + '</span>' +
+        '<span class="' + statusCls + '">' + escapeHtml(statusLabel) + '</span>' +
+        '<span class="hp-last-access">Último: ' + escapeHtml(lastAccessStr) + '</span>' +
+        '</div>' +
+        '<div class="hp-top-right">' +
+        '<button type="button" class="hp-btn" data-act="prev" title="Anterior (Alt+Shift+←)">◀ Anterior</button>' +
+        '<button type="button" class="hp-btn hp-btn-primary" data-act="next" title="Próximo (Alt+Shift+→)">Próximo ▶</button>' +
+        '<button type="button" class="hp-btn hp-btn-sky" data-act="list">Listagem</button>' +
+        '<button type="button" class="hp-btn hp-btn-danger" data-act="end">Encerrar</button>' +
+        '<button type="button" class="hp-btn" data-act="toggle-menu" aria-expanded="' + String(state.menuExpanded) + '">Editar &amp; Organizar ' + (state.menuExpanded ? '▴' : '▾') + '</button>' +
+        '</div>';
 
-      var profileOptions = '<option value="">Sem perfil</option>' +
-        state.profiles.map(function (p) {
-          return '<option value="' + escapeHtml(p.directory) + '"' + (pwaData && pwaData.profileDirectory === p.directory ? ' selected' : '') + '>' + escapeHtml(p.displayName || p.directory) + '</option>';
-        }).join('');
-
-      drawer.innerHTML =
-        '<div class="hp-head"><div><strong>' + escapeHtml(pwaData ? pwaData.name : 'Menu HubPWA') + '</strong>' +
-        '<div style="font-size:10px;color:#9ca3af;">' + (state.session ? escapeHtml(state.session.profileDirectory) + ' · ' + posIdx + '/' + totalItems : 'Página avulsa') + '</div></div>' +
-        '<button type="button" class="hp-btn" data-act="close-menu">✕</button></div>' +
-
-        (state.session
-          ? '<button type="button" class="hp-acc-btn" data-sec="nav"><span>Navegação da Fila (' + posIdx + '/' + totalItems + ')</span><span>' + (state.drawerSection === 'nav' ? '▾' : '▸') + '</span></button>' +
-            (state.drawerSection === 'nav'
-              ? '<div class="hp-acc-body"><div class="hp-row">' +
-                '<button type="button" class="hp-btn" style="flex:1" data-act="prev">Anterior</button>' +
-                '<button type="button" class="hp-btn hp-btn-primary" style="flex:1" data-act="next">Próximo</button>' +
-                '</div><div class="hp-row">' +
-                '<button type="button" class="hp-btn" style="flex:1" data-act="list">Listagem</button>' +
-                '<button type="button" class="hp-btn hp-btn-danger" style="flex:1" data-act="end">Encerrar</button>' +
-                '</div></div>'
-              : '')
-          : '') +
-
-        (pwaData
-          ? '<button type="button" class="hp-acc-btn" data-sec="access"><span>Acesso e Marcações</span><span>' + (state.drawerSection === 'access' ? '▾' : '▸') + '</span></button>' +
-            (state.drawerSection === 'access'
-              ? '<div class="hp-acc-body"><div class="hp-row"><span>Total: ' + (pwaData.accessCount || 0) + '</span>' +
-                '<button type="button" class="hp-btn" data-act="toggle-access">Alternar Acesso</button></div></div>'
-              : '') +
-
-            '<button type="button" class="hp-acc-btn" data-sec="edit"><span>Editar Dados e Notas</span><span>' + (state.drawerSection === 'edit' ? '▾' : '▸') + '</span></button>' +
-            (state.drawerSection === 'edit'
-              ? '<div class="hp-acc-body">' +
-                '<label class="hp-label">Nome<input class="hp-input" data-field="name" value="' + escapeHtml(pwaData.name) + '" /></label>' +
-                '<label class="hp-label">Anotações<textarea class="hp-textarea" rows="2" data-field="notes">' + escapeHtml(pwaData.notes) + '</textarea></label>' +
-                '<div class="hp-row" style="margin-top:8px;"><button type="button" class="hp-btn hp-btn-primary" style="width:100%" data-act="save-pwa">Salvar Alterações</button></div></div>'
-              : '') +
-
-            '<button type="button" class="hp-acc-btn" data-sec="folders"><span>Pastas</span><span>' + (state.drawerSection === 'folders' ? '▾' : '▸') + '</span></button>' +
-            (state.drawerSection === 'folders'
-              ? '<div class="hp-acc-body">' +
-                '<select class="hp-select" data-field="folderId">' + folderOptions + '</select>' +
-                '<div class="hp-row" style="margin-top:6px;"><input class="hp-input" style="margin-top:0" placeholder="Nova pasta..." data-field="newFolder" />' +
-                '<button type="button" class="hp-btn" data-act="create-folder">Criar</button></div></div>'
-              : '') +
-
-            '<button type="button" class="hp-acc-btn" data-sec="org"><span>Classificação, Temp. e Perfil</span><span>' + (state.drawerSection === 'org' ? '▾' : '▸') + '</span></button>' +
-            (state.drawerSection === 'org'
-              ? '<div class="hp-acc-body">' +
-                '<label class="hp-label">Temperatura<select class="hp-select" data-field="temperature">' +
-                '<option value="">Sem temperatura</option>' +
-                '<option value="hot"' + (pwaData.temperature === 'hot' ? ' selected' : '') + '>Quente</option>' +
-                '<option value="warm"' + (pwaData.temperature === 'warm' ? ' selected' : '') + '>Morno</option>' +
-                '<option value="cold"' + (pwaData.temperature === 'cold' ? ' selected' : '') + '>Frio</option>' +
-                '</select></label>' +
-                '<label class="hp-label">Estrelas<select class="hp-select" data-field="rating">' +
-                [0, 1, 2, 3, 4, 5].map(function (n) {
-                  return '<option value="' + n + '"' + (Number(pwaData.rating || 0) === n ? ' selected' : '') + '>' + n + '★</option>';
-                }).join('') +
-                '</select></label>' +
-                '<label class="hp-label">Perfil (não muda janela)<select class="hp-select" data-field="profileDirectory">' + profileOptions + '</select></label>' +
-                '<div class="hp-row" style="margin-top:8px;"><button type="button" class="hp-btn hp-btn-primary" style="width:100%" data-act="save-org">Aplicar Organização</button></div></div>'
-              : '')
-          : '') +
-
-        '<button type="button" class="hp-acc-btn" data-sec="ext"><span>Orientação e Antipopup (Alt+Shift+O)</span><span>' + (state.drawerSection === 'ext' ? '▾' : '▸') + '</span></button>' +
-        (state.drawerSection === 'ext'
-          ? '<div class="hp-acc-body"><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="flex:1" data-orient="normal">Normal</button>' +
-            '<button type="button" class="hp-btn" style="flex:1" data-orient="portrait">Retrato</button>' +
-            '<button type="button" class="hp-btn" style="flex:1" data-orient="landscape">Paisagem</button>' +
-            '</div><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="flex:1" data-act="toggle-pause">' + (paused ? 'Retomar Antipopup' : 'Pausar Antipopup') + '</button>' +
-            '<button type="button" class="hp-btn" style="flex:1" data-act="toggle-panel">Painel In-Page</button>' +
-            '</div><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="width:100%" data-act="undo-ad">Desfazer Bloqueio (' + undoStack.size() + ')</button>' +
-            '</div></div>'
-          : '');
-
-      drawer.addEventListener('click', function (ev) {
+      topbar.addEventListener('click', function (ev) {
         var btn = ev.target && ev.target.closest('button');
         if (!btn) return;
-        var sec = btn.getAttribute('data-sec');
         var act = btn.getAttribute('data-act');
-        var orient = btn.getAttribute('data-orient');
-        if (sec) {
-          state.drawerSection = state.drawerSection === sec ? null : sec;
-          renderUI();
-        } else if (act === 'close-menu') {
-          state.menuExpanded = false;
-          renderUI();
-        } else if (act === 'prev' && state.session) {
+        if (act === 'prev') {
           sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'prev' }).then(function (r) {
             if (r && r.data && r.data.session) {
               state.session = r.data.session;
               renderUI();
             }
           });
-        } else if (act === 'next' && state.session) {
+        } else if (act === 'next') {
           sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'next' }).then(function (r) {
             if (r && r.data && r.data.session) {
               state.session = r.data.session;
               renderUI();
             }
           });
-        } else if (act === 'list' && state.session) {
+        } else if (act === 'list') {
           sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'list' });
-        } else if (act === 'end' && state.session) {
+        } else if (act === 'end') {
           sendBg({ type: 'HUBPWA_END_SESSION', sessionId: state.session.id }).then(function () {
             state.session = null;
+            state.menuExpanded = false;
             renderUI();
           });
-        } else if (act === 'save-pwa') {
-          var nameInput = drawer.querySelector('[data-field="name"]');
-          var notesInput = drawer.querySelector('[data-field="notes"]');
-          patchCurrentPWA({
-            name: nameInput ? nameInput.value : undefined,
-            notes: notesInput ? notesInput.value : undefined,
-          });
-        } else if (act === 'create-folder') {
-          var nf = drawer.querySelector('[data-field="newFolder"]');
-          if (nf && nf.value.trim()) {
-            sendBg({
-              type: 'HUBPWA_API_FETCH',
-              path: '/api/folders',
-              options: {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name: nf.value.trim() }),
-              },
-            }).then(function (r) {
-              if (r && r.ok && r.data && r.data.folder) {
-                state.folders.push(r.data.folder);
-                void patchCurrentPWA({ folderId: r.data.folder.id });
-              }
-            });
+        } else if (act === 'toggle-menu') {
+          state.menuExpanded = !state.menuExpanded;
+          if (state.menuExpanded) {
+            void refreshHubMetadata();
           }
-        } else if (act === 'save-org') {
-          var tempInput = drawer.querySelector('[data-field="temperature"]');
-          var ratingInput = drawer.querySelector('[data-field="rating"]');
-          var profInput = drawer.querySelector('[data-field="profileDirectory"]');
-          patchCurrentPWA({
-            temperature: tempInput && tempInput.value ? tempInput.value : null,
-            rating: ratingInput ? Number(ratingInput.value) : undefined,
-            profileDirectory: profInput && profInput.value ? profInput.value : null,
-          });
-        } else if (act === 'toggle-access') {
-          patchCurrentPWA({ toggleAccessedToday: true });
-        } else if (act === 'toggle-pause' && state.config) {
-          state.config.antipopup.paused = !state.config.antipopup.paused;
-          sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config }).then(function () {
-            if (!state.config.antipopup.paused) scanAndFilterPopups();
-            renderUI();
-          });
-        } else if (act === 'toggle-panel') {
-          state.panelVisible = !state.panelVisible;
           renderUI();
-        } else if (act === 'undo-ad') {
-          restoreBlockedAd();
-        } else if (orient) {
-          sendBg({ type: 'HUBPWA_SET_TAB_ORIENTATION', mode: orient }).then(function (r) {
-            if (r && r.tabOrientation) {
-              state.tabOrientation = r.tabOrientation;
-              renderUI();
-            }
-          });
         }
       });
 
-      drawer.addEventListener('change', function (ev) {
-        var sel = ev.target;
-        if (!sel || sel.getAttribute('data-field') !== 'folderId') return;
-        void patchCurrentPWA({ folderId: sel.value || null });
-      });
+      uiRoot.appendChild(topbar);
 
-      uiRoot.appendChild(drawer);
+      // 2. Expandable Edit & Organization Menu below Top Bar
+      if (state.menuExpanded) {
+        var drawer = document.createElement('div');
+        drawer.className = 'hp-drawer';
+        var paused = Boolean(state.config && state.config.antipopup && state.config.antipopup.paused);
+        var autoPG = Boolean(state.config && state.config.orientation && state.config.orientation.autoDetectPG);
+        var orientMode = (state.tabOrientation && state.tabOrientation.effectiveMode) || 'normal';
+        var flags = (pwaData && pwaData.flags) || {};
+        var moneyDate = flags.moneyDate || '';
+
+        var folderOptions =
+          '<option value="">Sem Pasta (Raiz)</option>' +
+          state.folders
+            .map(function (f) {
+              return (
+                '<option value="' +
+                escapeHtml(f.id) +
+                '"' +
+                (pwaData && pwaData.folderId === f.id ? ' selected' : '') +
+                '>' +
+                escapeHtml(f.name) +
+                '</option>'
+              );
+            })
+            .join('');
+
+        var groupListOptions = state.groups
+          .map(function (g) {
+            return '<option value="' + escapeHtml(g) + '"></option>';
+          })
+          .join('');
+
+        var profileOptions =
+          '<option value="">Sem perfil</option>' +
+          state.profiles
+            .map(function (p) {
+              return (
+                '<option value="' +
+                escapeHtml(p.directory) +
+                '"' +
+                (pwaData && pwaData.profileDirectory === p.directory ? ' selected' : '') +
+                '>' +
+                escapeHtml(formatProfileBadge(p.directory) + (p.displayName ? ' (' + p.displayName + ')' : '')) +
+                '</option>'
+              );
+            })
+            .join('');
+
+        drawer.innerHTML =
+          '<div class="hp-head"><div><strong>' +
+          escapeHtml(displayName) +
+          '</strong><div style="font-size:10px;color:#9ca3af;">Edição &amp; Organização · Sincronia imediata com Hub</div></div>' +
+          '<button type="button" class="hp-btn hp-btn-sm" data-act="close-menu">✕</button></div>' +
+          (state.saveFeedback ? '<div class="hp-feedback">' + escapeHtml(state.saveFeedback) + '</div>' : '') +
+          (pwaData
+            ? '<button type="button" class="hp-acc-btn" data-sec="edit"><span>Editar Dados, Grupo e Notas</span><span>' +
+              (state.drawerSection === 'edit' ? '▾' : '▸') +
+              '</span></button>' +
+              (state.drawerSection === 'edit'
+                ? '<div class="hp-acc-body">' +
+                  '<label class="hp-label">Nome<input class="hp-input" data-field="name" value="' + escapeHtml(pwaData.name) + '" /></label>' +
+                  '<div class="hp-row" style="gap:6px;">' +
+                  '<label class="hp-label" style="flex:1;">Grupo<input class="hp-input" list="hp-ext-groups" data-field="group" value="' + escapeHtml(pwaData.group || pwaData.category || 'Geral') + '" /><datalist id="hp-ext-groups">' + groupListOptions + '</datalist></label>' +
+                  '<label class="hp-label" style="flex:1;">URL<input class="hp-input" data-field="url" value="' + escapeHtml(pwaData.url) + '" /></label>' +
+                  '</div>' +
+                  '<label class="hp-label">Anotações<textarea class="hp-textarea" rows="2" data-field="notes">' + escapeHtml(pwaData.notes) + '</textarea></label>' +
+                  '<div class="hp-row" style="margin-top:8px;">' +
+                  '<button type="button" class="hp-btn hp-btn-sm" data-act="toggle-pin">' + (pwaData.pinned ? '★ Fixada' : '☆ Fixar') + '</button>' +
+                  '<button type="button" class="hp-btn hp-btn-sm" data-act="refresh-icon">Atualizar Ícone</button>' +
+                  '<button type="button" class="hp-btn hp-btn-primary hp-btn-sm" data-act="save-pwa">Salvar Dados</button>' +
+                  '</div></div>'
+                : '') +
+              '<button type="button" class="hp-acc-btn" data-sec="folders"><span>Pastas</span><span>' +
+              (state.drawerSection === 'folders' ? '▾' : '▸') +
+              '</span></button>' +
+              (state.drawerSection === 'folders'
+                ? '<div class="hp-acc-body">' +
+                  '<div class="hp-row"><select class="hp-select" style="margin-top:0;flex:1;" data-field="folderId">' + folderOptions + '</select>' +
+                  (pwaData.folderId ? '<button type="button" class="hp-btn hp-btn-danger hp-btn-sm" data-act="delete-folder">Excluir</button>' : '') +
+                  '</div>' +
+                  '<div class="hp-row" style="margin-top:6px;"><input class="hp-input" style="margin-top:0" placeholder="Nova pasta..." data-field="newFolder" />' +
+                  '<button type="button" class="hp-btn hp-btn-sm" data-act="create-folder">Criar</button></div></div>'
+                : '') +
+              '<button type="button" class="hp-acc-btn" data-sec="org"><span>Classificação, Temp. e Perfil</span><span>' +
+              (state.drawerSection === 'org' ? '▾' : '▸') +
+              '</span></button>' +
+              (state.drawerSection === 'org'
+                ? '<div class="hp-acc-body">' +
+                  '<label class="hp-label">Classificação (Estrelas)</label>' +
+                  '<div class="hp-row" style="margin-top:4px;">' +
+                  [0, 1, 2, 3, 4, 5]
+                    .map(function (n) {
+                      var active = Number(pwaData.rating || 0) === n;
+                      return (
+                        '<button type="button" class="hp-btn hp-btn-sm ' +
+                        (active ? 'hp-btn-primary' : '') +
+                        '" style="flex:1;justify-content:center;" data-rating="' +
+                        n +
+                        '">' +
+                        n +
+                        '★</button>'
+                      );
+                    })
+                    .join('') +
+                  '</div>' +
+                  '<label class="hp-label">Temperatura</label>' +
+                  '<div class="hp-row" style="margin-top:4px;">' +
+                  [
+                    { key: 'hot', label: 'Quente' },
+                    { key: 'warm', label: 'Morno' },
+                    { key: 'cold', label: 'Frio' },
+                  ]
+                    .map(function (t) {
+                      var active = pwaData.temperature === t.key;
+                      return (
+                        '<button type="button" class="hp-btn hp-btn-sm ' +
+                        (active ? 'hp-btn-primary' : '') +
+                        '" style="flex:1;justify-content:center;" data-temp="' +
+                        t.key +
+                        '">' +
+                        t.label +
+                        '</button>'
+                      );
+                    })
+                    .join('') +
+                  '</div>' +
+                  '<label class="hp-label">Perfil (não altera janela atual)<select class="hp-select" data-field="profileDirectory">' +
+                  profileOptions +
+                  '</select></label></div>'
+                : '') +
+              '<button type="button" class="hp-acc-btn" data-sec="access"><span>Acesso e Marcações (COM, RB, BON, $)</span><span>' +
+              (state.drawerSection === 'access' ? '▾' : '▸') +
+              '</span></button>' +
+              (state.drawerSection === 'access'
+                ? '<div class="hp-acc-body">' +
+                  '<div class="hp-row"><span>Total de acessos: <strong>' + (pwaData.accessCount || 0) + '</strong></span>' +
+                  '<button type="button" class="hp-btn hp-btn-sm" data-act="toggle-access">' + (accessedToday ? 'Marcar Pendente' : 'Marcar Acessada') + '</button></div>' +
+                  '<label class="hp-label">$ Data (DD/MM)</label>' +
+                  '<div class="hp-row" style="margin-top:4px;"><input class="hp-input" style="margin-top:0;flex:1;" maxlength="5" placeholder="DD/MM" data-field="moneyDate" value="' + escapeHtml(moneyDate) + '" />' +
+                  '<button type="button" class="hp-btn hp-btn-sm" data-act="save-money-date">Aplicar $</button></div>' +
+                  '<label class="hp-label">Marcações Diárias</label>' +
+                  '<div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">' +
+                  ['com', 'rb', 'bon']
+                    .map(function (fk) {
+                      var st = getDailyFlagState(pwaData, fk);
+                      return (
+                        '<div class="hp-row" style="margin-bottom:0;">' +
+                        '<strong style="width:40px;text-transform:uppercase;">' + fk + '</strong>' +
+                        '<div style="display:flex;gap:4px;">' +
+                        '<button type="button" class="hp-btn hp-btn-sm ' + (st === 'check' ? 'hp-btn-primary' : '') + '" data-flag-key="' + fk + '" data-flag-val="check">✓</button>' +
+                        '<button type="button" class="hp-btn hp-btn-sm ' + (st === 'x' ? 'hp-btn-danger' : '') + '" data-flag-key="' + fk + '" data-flag-val="x">✕</button>' +
+                        '<button type="button" class="hp-btn hp-btn-sm" data-flag-key="' + fk + '" data-flag-val="clear">Limpar</button>' +
+                        '</div></div>'
+                      );
+                    })
+                    .join('') +
+                  '</div></div>'
+                : '')
+            : '') +
+          '<button type="button" class="hp-acc-btn" data-sec="ext"><span>Orientação &amp; Antipopup (' + escapeHtml(orientMode) + ')</span><span>' +
+          (state.drawerSection === 'ext' ? '▾' : '▸') +
+          '</span></button>' +
+          (state.drawerSection === 'ext'
+            ? '<div class="hp-acc-body"><div class="hp-row">' +
+              '<button type="button" class="hp-btn hp-btn-sm ' + (orientMode === 'normal' ? 'hp-btn-primary' : '') + '" style="flex:1;justify-content:center;" data-orient="normal">Normal</button>' +
+              '<button type="button" class="hp-btn hp-btn-sm ' + (orientMode === 'portrait' ? 'hp-btn-primary' : '') + '" style="flex:1;justify-content:center;" data-orient="portrait">Retrato</button>' +
+              '<button type="button" class="hp-btn hp-btn-sm ' + (orientMode === 'landscape' ? 'hp-btn-primary' : '') + '" style="flex:1;justify-content:center;" data-orient="landscape">Paisagem</button>' +
+              '</div><div class="hp-row">' +
+              '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-act="toggle-touch">' + (state.tabOrientation.touchEmulation ? 'Toque: Sim' : 'Toque: Não') + '</button>' +
+              '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-act="toggle-autopg">' + (autoPG ? 'Auto PG: Sim' : 'Auto PG: Não') + '</button>' +
+              '</div><div class="hp-row">' +
+              '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-act="toggle-pause">' + (paused ? 'Retomar Antipopup' : 'Pausar Antipopup') + '</button>' +
+              '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-act="toggle-panel">Painel In-Page</button>' +
+              '</div><div class="hp-row">' +
+              '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-act="undo-ad">Desfazer (' + undoStack.size() + ')</button>' +
+              '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-act="pick-ad">' + (state.pickerActive ? 'Clique no anúncio...' : 'Bloquear anúncio') + '</button>' +
+              '</div></div>'
+            : '');
+
+        drawer.addEventListener('click', function (ev) {
+          var btn = ev.target && ev.target.closest('button');
+          if (!btn) return;
+          var sec = btn.getAttribute('data-sec');
+          var act = btn.getAttribute('data-act');
+          var orient = btn.getAttribute('data-orient');
+          var ratingVal = btn.getAttribute('data-rating');
+          var tempVal = btn.getAttribute('data-temp');
+          var flagKey = btn.getAttribute('data-flag-key');
+          var flagVal = btn.getAttribute('data-flag-val');
+
+          if (sec) {
+            state.drawerSection = state.drawerSection === sec ? null : sec;
+            renderUI();
+          } else if (act === 'close-menu') {
+            state.menuExpanded = false;
+            renderUI();
+          } else if (act === 'save-pwa') {
+            var nameInput = drawer.querySelector('[data-field="name"]');
+            var groupInput = drawer.querySelector('[data-field="group"]');
+            var urlInput = drawer.querySelector('[data-field="url"]');
+            var notesInput = drawer.querySelector('[data-field="notes"]');
+            void patchCurrentPWA(
+              {
+                name: nameInput ? nameInput.value.trim() : undefined,
+                group: groupInput ? groupInput.value.trim() : undefined,
+                category: groupInput ? groupInput.value.trim() : undefined,
+                url: urlInput ? urlInput.value.trim() : undefined,
+                notes: notesInput ? notesInput.value : undefined,
+              },
+              'Dados salvos no Hub.'
+            );
+          } else if (act === 'toggle-pin' && pwaData) {
+            void patchCurrentPWA({ pinned: !pwaData.pinned }, !pwaData.pinned ? 'PWA fixada.' : 'PWA desafixada.');
+          } else if (act === 'refresh-icon' && pwaData) {
+            sendBg({
+              type: 'HUBPWA_API_FETCH',
+              path: '/api/pwas/refresh-icons',
+              options: {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids: [pwaData.id] }),
+              },
+            }).then(function () {
+              state.iconDataUrl = '';
+              void refreshHubMetadata();
+              showSaveMessage('Ícone atualizado.');
+            });
+          } else if (act === 'create-folder') {
+            var nf = drawer.querySelector('[data-field="newFolder"]');
+            if (nf && nf.value.trim()) {
+              sendBg({
+                type: 'HUBPWA_API_FETCH',
+                path: '/api/folders',
+                options: {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ name: nf.value.trim() }),
+                },
+              }).then(function (r) {
+                if (r && r.ok && r.data && r.data.folder) {
+                  state.folders.push(r.data.folder);
+                  void patchCurrentPWA({ folderId: r.data.folder.id }, 'Pasta criada e atribuída.');
+                }
+              });
+            }
+          } else if (act === 'delete-folder' && pwaData && pwaData.folderId) {
+            var delId = pwaData.folderId;
+            sendBg({
+              type: 'HUBPWA_API_FETCH',
+              path: '/api/folders/' + encodeURIComponent(delId),
+              options: { method: 'DELETE' },
+            }).then(function () {
+              state.folders = state.folders.filter(function (f) { return f.id !== delId; });
+              if (pwaData) pwaData.folderId = null;
+              showSaveMessage('Pasta excluída.');
+            });
+          } else if (ratingVal !== null) {
+            void patchCurrentPWA({ rating: Number(ratingVal) }, 'Classificação atualizada.');
+          } else if (tempVal && pwaData) {
+            var nextTemp = pwaData.temperature === tempVal ? null : tempVal;
+            void patchCurrentPWA({ temperature: nextTemp }, 'Temperatura atualizada.');
+          } else if (act === 'toggle-access') {
+            void patchCurrentPWA({ toggleAccessedToday: true }, 'Status atualizado.');
+          } else if (act === 'save-money-date' && pwaData) {
+            var mdInput = drawer.querySelector('[data-field="moneyDate"]');
+            var val = mdInput ? mdInput.value.trim() : '';
+            void patchCurrentPWA(
+              { flags: Object.assign({}, pwaData.flags || {}, { moneyDate: val }) },
+              'Data ($) atualizada.'
+            );
+          } else if (flagKey && flagVal && pwaData) {
+            var dField = flagKey === 'com' ? 'comDate' : flagKey === 'rb' ? 'rbDate' : 'bonDate';
+            var sField = flagKey === 'com' ? 'comState' : flagKey === 'rb' ? 'rbState' : 'bonState';
+            var today = getTodayLocalStr();
+            var patchFlags = Object.assign({}, pwaData.flags || {});
+            patchFlags[dField] = flagVal === 'clear' ? null : today;
+            patchFlags[sField] = flagVal === 'clear' ? null : flagVal;
+            void patchCurrentPWA({ flags: patchFlags }, 'Marcação atualizada.');
+          } else if (act === 'toggle-pause' && state.config) {
+            state.config.antipopup.paused = !state.config.antipopup.paused;
+            sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config }).then(function () {
+              if (!state.config.antipopup.paused) scanAndFilterPopups();
+              renderUI();
+            });
+          } else if (act === 'toggle-autopg' && state.config) {
+            state.config.orientation.autoDetectPG = !state.config.orientation.autoDetectPG;
+            sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config }).then(function () {
+              renderUI();
+            });
+          } else if (act === 'toggle-touch') {
+            sendBg({ type: 'HUBPWA_SET_TAB_TOUCH', enabled: !state.tabOrientation.touchEmulation }).then(function (r) {
+              if (r && r.tabOrientation) {
+                state.tabOrientation = r.tabOrientation;
+                renderUI();
+              }
+            });
+          } else if (act === 'toggle-panel') {
+            state.panelVisible = !state.panelVisible;
+            renderUI();
+          } else if (act === 'undo-ad') {
+            restoreBlockedAd();
+          } else if (act === 'pick-ad') {
+            startPickerMode();
+          } else if (orient) {
+            sendBg({ type: 'HUBPWA_SET_TAB_ORIENTATION', mode: orient }).then(function (r) {
+              if (r && r.tabOrientation) {
+                state.tabOrientation = r.tabOrientation;
+                renderUI();
+              }
+            });
+          }
+        });
+
+        drawer.addEventListener('change', function (ev) {
+          var sel = ev.target;
+          if (!sel) return;
+          var field = sel.getAttribute('data-field');
+          if (field === 'folderId') {
+            void patchCurrentPWA({ folderId: sel.value || null }, 'Pasta atualizada.');
+          } else if (field === 'profileDirectory') {
+            void patchCurrentPWA({ profileDirectory: sel.value || null }, 'Perfil da PWA atualizado.');
+          }
+        });
+
+        uiRoot.appendChild(drawer);
+      }
     }
 
-    // 3. In-page Orientation & Antipopup Panel (Alt+Shift+O) with Expandable Menus
+    // 3. In-page Orientation & Antipopup Panel (Alt+Shift+O)
     if (state.panelVisible) {
       var panel = document.createElement('div');
       panel.className = 'hp-panel';
       var isPaused = Boolean(state.config && state.config.antipopup && state.config.antipopup.paused);
       panel.innerHTML =
-        '<div class="hp-head"><strong>Orientação & Antipopup</strong>' +
-        '<button type="button" class="hp-btn" data-p="close">Ocultar</button></div>' +
-
+        '<div class="hp-head"><strong>Orientação &amp; Antipopup</strong>' +
+        '<button type="button" class="hp-btn hp-btn-sm" data-p="close">Ocultar</button></div>' +
         '<button type="button" class="hp-acc-btn" data-psec="orientation"><span>Orientação (' + escapeHtml(state.tabOrientation.effectiveMode) + ')</span><span>' + (state.panelSection === 'orientation' ? '▾' : '▸') + '</span></button>' +
         (state.panelSection === 'orientation'
           ? '<div class="hp-acc-body"><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="flex:1" data-po="normal">Normal</button>' +
-            '<button type="button" class="hp-btn" style="flex:1" data-po="portrait">Retrato</button>' +
-            '<button type="button" class="hp-btn" style="flex:1" data-po="landscape">Paisagem</button>' +
+            '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-po="normal">Normal</button>' +
+            '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-po="portrait">Retrato</button>' +
+            '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-po="landscape">Paisagem</button>' +
             '</div><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="width:100%" data-p="touch">' +
+            '<button type="button" class="hp-btn hp-btn-sm" style="width:100%;justify-content:center;" data-p="touch">' +
             (state.tabOrientation.touchEmulation ? 'Toque: Ativo' : 'Toque: Desativado') + '</button>' +
             '</div></div>'
           : '') +
-
         '<button type="button" class="hp-acc-btn" data-psec="antipopup"><span>Antipopup (' + (isPaused ? 'Pausado' : 'Ativo') + ')</span><span>' + (state.panelSection === 'antipopup' ? '▾' : '▸') + '</span></button>' +
         (state.panelSection === 'antipopup'
           ? '<div class="hp-acc-body"><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="flex:1" data-p="pause">' + (isPaused ? 'Retomar' : 'Pausar') + '</button>' +
-            '<button type="button" class="hp-btn" style="flex:1" data-p="undo">Desfazer (' + undoStack.size() + ')</button>' +
+            '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-p="pause">' + (isPaused ? 'Retomar' : 'Pausar') + '</button>' +
+            '<button type="button" class="hp-btn hp-btn-sm" style="flex:1;justify-content:center;" data-p="undo">Desfazer (' + undoStack.size() + ')</button>' +
             '</div><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="width:100%" data-p="pick">' +
+            '<button type="button" class="hp-btn hp-btn-sm" style="width:100%;justify-content:center;" data-p="pick">' +
             (state.pickerActive ? 'Clique no anúncio na página...' : 'Selecionar anúncio manualmente') + '</button>' +
             '</div></div>'
           : '');
@@ -771,7 +1117,7 @@
           '</span>';
         var rBtn = document.createElement('button');
         rBtn.type = 'button';
-        rBtn.className = 'hp-btn hp-btn-primary';
+        rBtn.className = 'hp-btn hp-btn-primary hp-btn-sm';
         rBtn.textContent = 'Restaurar';
         rBtn.addEventListener('click', function () {
           restoreBlockedAd(entry.id);
@@ -782,6 +1128,10 @@
       uiRoot.appendChild(thumbs);
     }
   }
+
+  document.addEventListener('fullscreenchange', function () {
+    renderUI();
+  });
 
   // Keyboard shortcuts fallback inside content pages
   window.addEventListener('keydown', function (e) {
@@ -807,13 +1157,20 @@
     } else if (msg.type === 'HUBPWA_ORIENTATION_UPDATED' && msg.tabState) {
       state.tabOrientation = msg.tabState;
       renderUI();
+    } else if (msg.type === 'HUBPWA_SESSION_UPDATED') {
+      if (msg.session) state.session = msg.session;
+      if (msg.updatedPwa && msg.updatedPwa.id) {
+        state.pwasMap[msg.updatedPwa.id] = msg.updatedPwa;
+      }
+      renderUI();
     } else if (msg.type === 'HUBPWA_SESSION_ENDED') {
       state.session = null;
+      state.menuExpanded = false;
       renderUI();
     }
   });
 
-  // Bootstrap config, session, initial PG scan, and MutationObserver
+  // Bootstrap config, session, Hub state, icon, PG scan, and MutationObserver
   sendBg({
     type: 'HUBPWA_GET_BOOTSTRAP',
     url: location.href,
@@ -826,6 +1183,9 @@
       state.hubOrigin = res.hubOrigin || state.hubOrigin;
       state.config = res.config || null;
       state.session = res.session || null;
+      if (res.hubState) applyHubStatePayload(res.hubState);
+      if (Array.isArray(res.profiles)) state.profiles = res.profiles;
+      if (res.iconDataUrl) state.iconDataUrl = res.iconDataUrl;
       state.panelVisible = Boolean(res.config && res.config.panelVisible);
       if (res.tabOrientation) state.tabOrientation = res.tabOrientation;
     }

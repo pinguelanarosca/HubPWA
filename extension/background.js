@@ -12,6 +12,7 @@ importScripts('src/orientationCore.js');
   var orientationMachine = new HubPWAOrientationCore.OrientationTabStateMachine();
   var cachedHubOrigin = null;
   var activeSessionBinding = null; // { sessionId, windowId, tabId, profileDirectory, sessionSnapshot, pendingNav: { pwaId, index, url, requestedAt } | null }
+  var iconDataUrlCache = new Map();
 
   function normalizeOrigin(origin) {
     if (!origin || typeof origin !== 'string') return '';
@@ -106,6 +107,38 @@ importScripts('src/orientationCore.js');
       throw err;
     }
     return data;
+  }
+
+  async function resolveIconDataUrl(rawIconUrl) {
+    if (!rawIconUrl || typeof rawIconUrl !== 'string') return '';
+    if (rawIconUrl.indexOf('data:') === 0) return rawIconUrl;
+    var origin = await resolveHubOrigin();
+    var targetUrl = rawIconUrl.indexOf('/') === 0 ? origin + rawIconUrl : rawIconUrl;
+    if (iconDataUrlCache.has(targetUrl)) {
+      return iconDataUrlCache.get(targetUrl) || '';
+    }
+    try {
+      var res = await fetchWithTimeout(targetUrl, { cache: 'force-cache' }, 1500);
+      if (!res.ok) return '';
+      var blob = await res.blob();
+      var dataUrl = await new Promise(function (resolve) {
+        var reader = new FileReader();
+        reader.onloadend = function () {
+          resolve(typeof reader.result === 'string' ? reader.result : '');
+        };
+        reader.onerror = function () {
+          resolve('');
+        };
+        reader.readAsDataURL(blob);
+      });
+      if (dataUrl) {
+        if (iconDataUrlCache.size > 200) iconDataUrlCache.clear();
+        iconDataUrlCache.set(targetUrl, dataUrl);
+      }
+      return dataUrl;
+    } catch (_err) {
+      return '';
+    }
   }
 
   async function migrateLegacyStorageIfNeeded() {
@@ -456,7 +489,25 @@ importScripts('src/orientationCore.js');
         ok: true,
         finalUrl: details.url,
       }),
-    }).catch(function () {});
+    })
+      .then(function (recRes) {
+        if (recRes && recRes.session && activeSessionBinding) {
+          activeSessionBinding.sessionSnapshot = recRes.session;
+          saveBinding(activeSessionBinding).catch(function () {});
+        }
+        chrome.tabs.sendMessage(
+          details.tabId,
+          {
+            type: 'HUBPWA_SESSION_UPDATED',
+            session: recRes && recRes.session ? recRes.session : null,
+            updatedPwa: recRes && recRes.item ? recRes.item : null,
+          },
+          function () {
+            void chrome.runtime.lastError;
+          }
+        );
+      })
+      .catch(function () {});
   });
 
   chrome.webNavigation.onErrorOccurred.addListener(function (details) {
@@ -577,12 +628,31 @@ importScripts('src/orientationCore.js');
         if (msg.type === 'HUBPWA_GET_BOOTSTRAP') {
           var config = await migrateLegacyStorageIfNeeded();
           var binding = await loadSavedBinding();
-          var session = (binding && binding.sessionSnapshot && binding.sessionSnapshot.status === 'active')
-            ? binding.sessionSnapshot
-            : null;
-          if (binding && binding.sessionId && (!tabId || !binding.tabId || binding.tabId === tabId)) {
+          var senderWinId = sender && sender.tab ? sender.tab.windowId : null;
+          var matchesBindingTab =
+            binding &&
+            binding.sessionId &&
+            (!tabId ||
+              !binding.tabId ||
+              binding.tabId === tabId ||
+              (senderWinId && binding.windowId && binding.windowId === senderWinId));
+          var session =
+            matchesBindingTab && binding.sessionSnapshot && binding.sessionSnapshot.status === 'active'
+              ? binding.sessionSnapshot
+              : null;
+
+          var stateData = null;
+          var profilesData = null;
+          if (matchesBindingTab) {
             try {
-              var sRes = await hubFetch('/api/work-sessions/' + encodeURIComponent(binding.sessionId));
+              var settled = await Promise.all([
+                hubFetch('/api/work-sessions/' + encodeURIComponent(binding.sessionId)).catch(function () { return null; }),
+                hubFetch('/api/state').catch(function () { return null; }),
+                hubFetch('/api/chrome-profiles').catch(function () { return null; }),
+              ]);
+              var sRes = settled[0];
+              stateData = settled[1];
+              profilesData = settled[2];
               if (sRes && sRes.session) {
                 if (sRes.session.status === 'active') {
                   session = sRes.session;
@@ -594,6 +664,20 @@ importScripts('src/orientationCore.js');
               }
             } catch (_err) {}
           }
+
+          var currentIconDataUrl = '';
+          if (session && Array.isArray(session.items) && session.currentIndex >= 0 && session.currentIndex < session.items.length) {
+            var curEntry = session.items[session.currentIndex];
+            var rawIcon = curEntry && curEntry.icon;
+            if (stateData && Array.isArray(stateData.pwas)) {
+              var matchedLive = stateData.pwas.find(function (p) { return p && curEntry && p.id === curEntry.pwaId; });
+              if (matchedLive && matchedLive.icon) rawIcon = matchedLive.icon;
+            }
+            if (rawIcon) {
+              currentIconDataUrl = await resolveIconDataUrl(rawIcon);
+            }
+          }
+
           syncExtensionConfigWithHub().catch(function () {});
           var tabEval = tabId
             ? orientationMachine.evaluateNavigation(tabId, {
@@ -613,8 +697,17 @@ importScripts('src/orientationCore.js');
             config: config,
             binding: binding,
             session: session,
+            hubState: stateData || null,
+            profiles: profilesData && Array.isArray(profilesData.profiles) ? profilesData.profiles : [],
+            iconDataUrl: currentIconDataUrl,
             tabOrientation: tabEval.state,
           });
+          return;
+        }
+
+        if (msg.type === 'HUBPWA_FETCH_ICON' && msg.iconUrl) {
+          var fetchedIcon = await resolveIconDataUrl(msg.iconUrl);
+          sendResponse({ ok: true, iconDataUrl: fetchedIcon });
           return;
         }
 
