@@ -62,12 +62,66 @@ export function validateSessionSingleProfile(items: PWAItem[]): SingleProfileVal
   };
 }
 
+export interface SelectionProfileGroup {
+  profileDirectory: string;
+  count: number;
+  pwaIds: string[];
+  names: string[];
+}
+
+export interface SelectionProfileAnalysis {
+  valid: boolean;
+  profiles: SelectionProfileGroup[];
+  error?: string;
+}
+
+/**
+ * Groups selected PWAs by canonical Chrome profile directory so the Hub can guide
+ * single-profile trimming instead of silently splitting sessions.
+ */
+export function analyzeSelectionProfiles(items: PWAItem[]): SelectionProfileAnalysis {
+  const validItems = Array.isArray(items) ? items.filter((it) => it && it.id && it.url) : [];
+  if (validItems.length === 0) {
+    return {
+      valid: false,
+      profiles: [],
+      error: 'Selecione pelo menos uma PWA válida para iniciar a navegação sequencial.',
+    };
+  }
+
+  const groupMap = new Map<string, SelectionProfileGroup>();
+  for (const item of validItems) {
+    const resolved = resolveItemProfileDirectory(item);
+    const key = resolved.toLowerCase();
+    let grp = groupMap.get(key);
+    if (!grp) {
+      grp = { profileDirectory: resolved, count: 0, pwaIds: [], names: [] };
+      groupMap.set(key, grp);
+    }
+    grp.count += 1;
+    grp.pwaIds.push(item.id);
+    grp.names.push(item.name);
+  }
+
+  const profiles = Array.from(groupMap.values()).sort((a, b) => b.count - a.count);
+  if (profiles.length > 1) {
+    return {
+      valid: false,
+      profiles,
+      error: `Cada sessão permite apenas um perfil do Chrome. Foram detectados ${profiles.length} perfis na seleção (${profiles.map((p) => p.profileDirectory).join(', ')}).`,
+    };
+  }
+
+  return { valid: true, profiles };
+}
+
 export function createWorkSessionState(
   selectedItems: PWAItem[],
   options: {
     id?: string;
     now?: Date;
     profileOverride?: string;
+    startImmediately?: boolean;
   } = {}
 ): WorkSession {
   const validation = validateSessionSingleProfile(selectedItems);
@@ -95,18 +149,126 @@ export function createWorkSessionState(
     status: 'pending',
   }));
 
+  const startImmediately = Boolean(options.startImmediately) && items.length > 0;
+
   return {
     id: sessionId,
     profileDirectory,
     status: 'active',
-    viewMode: 'list',
-    currentIndex: -1,
+    viewMode: startImmediately ? 'navigating' : 'list',
+    currentIndex: startImmediately ? 0 : -1,
     items,
     windowId: null,
     tabId: null,
     createdAt: iso,
     updatedAt: iso,
     endedAt: null,
+  };
+}
+
+/**
+ * Reorders items inside an active WorkSession while strictly preserving:
+ * - identity (`pwaId`) of the currently active PWA (`currentIndex` shifts to its new slot)
+ * - per-item statuses, visit logs, and error markers
+ * - `viewMode` and `profileDirectory` (never interrupts or restarts navigation)
+ */
+export function reorderWorkSessionItems(
+  session: WorkSession,
+  fromIndex: number,
+  toIndex: number,
+  now: Date = new Date()
+): { session: WorkSession; changed: boolean } {
+  if (!session || !Array.isArray(session.items) || session.items.length < 2) {
+    return { session, changed: false };
+  }
+  const total = session.items.length;
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    fromIndex >= total ||
+    toIndex < 0 ||
+    toIndex >= total ||
+    fromIndex === toIndex
+  ) {
+    return { session, changed: false };
+  }
+
+  const activePwaId =
+    session.currentIndex >= 0 && session.currentIndex < total
+      ? session.items[session.currentIndex]?.pwaId || null
+      : null;
+
+  const nextItems = session.items.slice();
+  const [moved] = nextItems.splice(fromIndex, 1);
+  nextItems.splice(toIndex, 0, moved);
+
+  const nextCurrentIndex = activePwaId
+    ? nextItems.findIndex((it) => it.pwaId === activePwaId)
+    : session.currentIndex;
+
+  return {
+    session: {
+      ...session,
+      items: nextItems,
+      currentIndex: nextCurrentIndex,
+      updatedAt: now.toISOString(),
+    },
+    changed: true,
+  };
+}
+
+export function reorderWorkSessionByPwaIds(
+  session: WorkSession,
+  orderedPwaIds: string[],
+  now: Date = new Date()
+): { session: WorkSession; changed: boolean } {
+  if (!session || !Array.isArray(session.items) || session.items.length < 2 || !Array.isArray(orderedPwaIds)) {
+    return { session, changed: false };
+  }
+  const byId = new Map<string, WorkSessionItem>();
+  session.items.forEach((it) => {
+    if (it?.pwaId) byId.set(it.pwaId, it);
+  });
+
+  const reordered: WorkSessionItem[] = [];
+  const used = new Set<string>();
+  for (const id of orderedPwaIds) {
+    const clean = String(id || '').trim();
+    if (!clean || used.has(clean)) continue;
+    const item = byId.get(clean);
+    if (item) {
+      used.add(clean);
+      reordered.push(item);
+    }
+  }
+  // Append any remaining items that were not explicitly included so no item is ever dropped
+  for (const item of session.items) {
+    if (!used.has(item.pwaId)) {
+      used.add(item.pwaId);
+      reordered.push(item);
+    }
+  }
+
+  const changed = reordered.some((it, idx) => it.pwaId !== session.items[idx]?.pwaId);
+  if (!changed) return { session, changed: false };
+
+  const activePwaId =
+    session.currentIndex >= 0 && session.currentIndex < session.items.length
+      ? session.items[session.currentIndex]?.pwaId || null
+      : null;
+  const nextCurrentIndex = activePwaId
+    ? reordered.findIndex((it) => it.pwaId === activePwaId)
+    : session.currentIndex;
+
+  return {
+    session: {
+      ...session,
+      items: reordered,
+      currentIndex: nextCurrentIndex,
+      updatedAt: now.toISOString(),
+    },
+    changed: true,
   };
 }
 
@@ -224,6 +386,7 @@ export function recordWorkSessionNavigation(
     ok: boolean;
     finalUrl?: string;
     errorMessage?: string;
+    forceFailureStatus?: boolean;
     now?: Date;
   }
 ): {
@@ -259,9 +422,15 @@ export function recordWorkSessionNavigation(
   }
 
   const existing = session.items[targetIdx];
+  const nextStatus = payload.ok
+    ? 'accessed'
+    : payload.forceFailureStatus || existing.status !== 'accessed'
+    ? 'failed'
+    : 'accessed';
+
   const updatedItem: WorkSessionItem = {
     ...existing,
-    status: payload.ok ? 'accessed' : existing.status === 'accessed' ? 'accessed' : 'failed',
+    status: nextStatus,
     lastVisitedUrl: payload.finalUrl || existing.lastVisitedUrl || existing.url,
     lastVisitedAt: iso,
     ...(payload.ok

@@ -10,6 +10,9 @@ import {
   getWorkSessionProgress,
   getTemperatureDisplay,
   syncItemEditsIntoSession,
+  analyzeSelectionProfiles,
+  reorderWorkSessionItems,
+  reorderWorkSessionByPwaIds,
 } from './workSessionLogic';
 import { buildWorkSessionChromeCommands } from './launchConfig';
 import { PWAItem } from '../types/pwa';
@@ -218,3 +221,84 @@ test('WorkSession failure preserves lastError without marking accessed and ended
   assert.equal(afterEnd.changed, false);
   assert.equal(afterEnd.targetItem, null);
 });
+
+test('analyzeSelectionProfiles groups divergent profiles for single-profile trimming modal', () => {
+  const mixed = [
+    makeItem({ id: 'a1', name: 'A1', profileDirectory: 'Profile 5' }),
+    makeItem({ id: 'a2', name: 'A2', profileDirectory: 'Profile 5' }),
+    makeItem({ id: 'b1', name: 'B1', profileDirectory: 'Profile 2' }),
+  ];
+  const analysis = analyzeSelectionProfiles(mixed);
+  assert.equal(analysis.valid, false);
+  assert.equal(analysis.profiles.length, 2);
+  assert.equal(analysis.profiles[0].profileDirectory, 'Profile 5');
+  assert.equal(analysis.profiles[0].count, 2);
+  assert.deepEqual(analysis.profiles[0].pwaIds, ['a1', 'a2']);
+  assert.equal(analysis.profiles[1].profileDirectory, 'Profile 2');
+  assert.deepEqual(analysis.profiles[1].pwaIds, ['b1']);
+
+  const single = analyzeSelectionProfiles(mixed.slice(0, 2));
+  assert.equal(single.valid, true);
+  assert.equal(single.profiles[0].profileDirectory, 'Profile 5');
+});
+
+test('createWorkSessionState with startImmediately jumps straight to navigating index 0', () => {
+  const items = [
+    makeItem({ id: 'p1', name: 'Site 1', profileDirectory: 'Profile 1' }),
+    makeItem({ id: 'p2', name: 'Site 2', profileDirectory: 'Profile 1' }),
+  ];
+  const ws = createWorkSessionState(items, { id: 'ws_direct', startImmediately: true });
+  assert.equal(ws.viewMode, 'navigating');
+  assert.equal(ws.currentIndex, 0);
+  assert.equal(getWorkSessionProgress(ws).counterLabel, '1/2');
+});
+
+test('reorderWorkSessionItems and reorderWorkSessionByPwaIds preserve active PWA identity and statuses', () => {
+  const items = [
+    makeItem({ id: 'p1', name: 'Site 1', profileDirectory: 'Profile 5' }),
+    makeItem({ id: 'p2', name: 'Site 2', profileDirectory: 'Profile 5' }),
+    makeItem({ id: 'p3', name: 'Site 3', profileDirectory: 'Profile 5' }),
+    makeItem({ id: 'p4', name: 'Site 4', profileDirectory: 'Profile 5' }),
+  ];
+  let ws = createWorkSessionState(items, { id: 'ws_reord', startImmediately: true });
+  ws = navigateWorkSession(ws, 'jump', 1).session; // Active = p2 (index 1)
+  ws = recordWorkSessionNavigation(ws, { pwaId: 'p1', ok: true, finalUrl: 'https://p1.example.com' }).session;
+  ws = recordWorkSessionNavigation(ws, { pwaId: 'p3', ok: false, errorMessage: 'Timeout' }).session;
+
+  // Move active p2 (index 1) to index 3 -> active PWA stays p2, index shifts to 3
+  const movedActive = reorderWorkSessionItems(ws, 1, 3);
+  assert.equal(movedActive.changed, true);
+  assert.deepEqual(movedActive.session.items.map((it) => it.pwaId), ['p1', 'p3', 'p4', 'p2']);
+  assert.equal(movedActive.session.currentIndex, 3);
+  assert.equal(movedActive.session.items[3].pwaId, 'p2');
+  assert.equal(movedActive.session.items[0].status, 'accessed');
+  assert.equal(movedActive.session.items[1].status, 'failed');
+
+  // Reorder by explicit ID list putting p4 first and p2 at index 1
+  const byIds = reorderWorkSessionByPwaIds(movedActive.session, ['p4', 'p2', 'p1', 'p3']);
+  assert.equal(byIds.changed, true);
+  assert.deepEqual(byIds.session.items.map((it) => it.pwaId), ['p4', 'p2', 'p1', 'p3']);
+  assert.equal(byIds.session.currentIndex, 1);
+
+  // Moving to identical index is a no-op
+  const noop = reorderWorkSessionItems(byIds.session, 1, 1);
+  assert.equal(noop.changed, false);
+});
+
+test('forceFailureStatus overrides previously accessed session status without setting shouldMarkAccessed', () => {
+  const items = [makeItem({ id: 'p1', name: 'Site 1', profileDirectory: 'Profile 2' })];
+  let ws = createWorkSessionState(items, { id: 'ws_force_fail', startImmediately: true });
+  ws = recordWorkSessionNavigation(ws, { pwaId: 'p1', ok: true }).session;
+  assert.equal(ws.items[0].status, 'accessed');
+
+  const forced = recordWorkSessionNavigation(ws, {
+    pwaId: 'p1',
+    ok: false,
+    forceFailureStatus: true,
+    errorMessage: 'Falha marcada manualmente',
+  });
+  assert.equal(forced.shouldMarkAccessed, false);
+  assert.equal(forced.matchedItem?.status, 'failed');
+  assert.equal(forced.matchedItem?.lastError, 'Falha marcada manualmente');
+});
+

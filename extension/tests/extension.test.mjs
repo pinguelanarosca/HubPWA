@@ -208,20 +208,30 @@ test('MV3 Manifest, background.js, content.js, and WorkSessionPage satisfy same-
   assert.match(bgSrc, /HUBPWA_PING/);
   assert.match(bgSrc, /HUBPWA_METADATA_READY/);
   assert.match(bgSrc, /HUBPWA_HUB_SYNC_EVENT/);
+  assert.match(bgSrc, /HUBPWA_REORDER_SESSION/);
+  assert.match(bgSrc, /HUBPWA_MARK_FAILURE/);
+  assert.match(bgSrc, /HUBPWA_SET_HUD_POSITION/);
   assert.match(bgSrc, /\?includeMeta=1/);
   assert.match(bgSrc, /navToken/);
   assert.match(bgSrc, /ensureHubSseStream/);
   assert.match(bgSrc, /function serialize\(/);
   assert.match(bgSrc, /isTypingInTab/);
   assert.match(bgSrc, /chrome\.tabs\.update/);
+  assert.match(bgSrc, /webNavigation\.onCompleted/);
+  assert.match(bgSrc, /webNavigation\.onErrorOccurred/);
+  assert.match(bgSrc, /net::ERR_ABORTED/);
   assert.doesNotMatch(bgSrc, /chrome\.windows\.create/);
 
   assert.match(contentSrc, /HUBPWA_EXTENSION_READY/);
   assert.match(contentSrc, /work-session-hud-collapsed/);
-  assert.match(contentSrc, /Recolher/);
+  assert.match(contentSrc, /work-session-queue-drawer/);
+  assert.match(contentSrc, /HUBPWA_REORDER_SESSION/);
+  assert.match(contentSrc, /HUBPWA_SET_HUD_POSITION/);
+  assert.match(contentSrc, /Recolher HUD/);
   assert.match(contentSrc, /chrome\.storage\.onChanged/);
   assert.match(contentSrc, /shadowHost\.isConnected/);
-  assert.match(contentSrc, /confirm-nav/);
+  assert.doesNotMatch(contentSrc, /confirm-nav/);
+  assert.doesNotMatch(contentSrc, /Confirmar Acesso/i);
   assert.match(contentSrc, /fail-nav/);
   assert.match(contentSrc, /normalizeMoneyDateInput/);
   assert.match(contentSrc, /DOMContentLoaded/);
@@ -229,9 +239,12 @@ test('MV3 Manifest, background.js, content.js, and WorkSessionPage satisfy same-
 
   assert.doesNotMatch(workPageSrc, /window\.open/);
   assert.doesNotMatch(workPageSrc, /companion/i);
+  assert.doesNotMatch(workPageSrc, /work-session-confirm-btn/);
+  assert.doesNotMatch(workPageSrc, /work-session-confirm-access-btn/);
+  assert.doesNotMatch(workPageSrc, /Confirmar Acesso/i);
 });
 
-test('MV3 background.js runtime: same-tab chrome.tabs.update, immediate Hub recording, boundary checks, and typing guard', async () => {
+test('MV3 background.js runtime: autostart direct nav, technical completion recording, ERR_ABORTED ignore, SW restart recovery, and queue reorder', async () => {
   const orientationSrc = fs.readFileSync(path.resolve(__dirname, '../src/orientationCore.js'), 'utf-8');
   const bgSrc = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf-8');
 
@@ -241,63 +254,66 @@ test('MV3 background.js runtime: same-tab chrome.tabs.update, immediate Hub reco
   const windowsCreated = [];
   let commandListener = null;
   let messageListener = null;
-  let beforeNavigateListener = null;
+  let committedListener = null;
+  let completedListener = null;
+  let historyStateListener = null;
+  let errorOccurredListener = null;
+  let tabUpdatedListener = null;
   let typingReturn = false;
 
   const sessionObj = {
     id: 'ws_sim_1',
     profileDirectory: 'Profile 5',
     status: 'active',
-    viewMode: 'list',
-    currentIndex: -1,
+    viewMode: 'navigating',
+    currentIndex: 0,
     items: [
       { pwaId: 'p1', name: 'Site 1', url: 'https://site1.example.com', profileDirectory: 'Profile 5', status: 'pending' },
       { pwaId: 'p2', name: 'Site 2', url: 'https://site2.example.com', profileDirectory: 'Profile 5', status: 'pending' },
+      { pwaId: 'p3', name: 'Site 3', url: 'https://site3.example.com', profileDirectory: 'Profile 5', status: 'pending' },
     ],
   };
 
-  const sandbox = {
-    console,
-    URL,
-    Date,
-    Math,
-    Set,
-    Map,
-    Promise,
-    Error,
-    TextDecoder,
-    AbortController,
-    AbortSignal: undefined,
-    FileReader: class {},
-    setTimeout,
-    clearTimeout,
-    importScripts: () => {},
-    fetch: async (url, opts) => {
-      if (url.endsWith('/api/extension/status')) {
-        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
-      }
-      if (url.includes('/navigate')) {
-        const body = JSON.parse(opts.body);
-        if (body.action === 'next') {
-          if (sessionObj.currentIndex < 0) {
-            sessionObj.currentIndex = 0;
-            sessionObj.viewMode = 'navigating';
-            return {
-              ok: true,
-              status: 200,
-              text: async () =>
-                JSON.stringify({
-                  success: true,
-                  session: structuredClone(sessionObj),
-                  targetItem: sessionObj.items[0],
-                  changed: true,
-                  boundary: null,
-                }),
-            };
-          }
-          if (sessionObj.currentIndex + 1 < sessionObj.items.length) {
-            sessionObj.currentIndex += 1;
-            sessionObj.viewMode = 'navigating';
+  function createSandbox() {
+    const sb = {
+      console,
+      URL,
+      Date,
+      Math,
+      Set,
+      Map,
+      Promise,
+      Error,
+      TextDecoder,
+      AbortController,
+      AbortSignal: undefined,
+      FileReader: class {},
+      setTimeout,
+      clearTimeout,
+      importScripts: () => {},
+      fetch: async (url, opts) => {
+        if (url.endsWith('/api/extension/status')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+        }
+        if (url.includes('/navigate')) {
+          const body = JSON.parse(opts.body);
+          if (body.action === 'next') {
+            if (sessionObj.currentIndex + 1 < sessionObj.items.length) {
+              sessionObj.currentIndex += 1;
+              sessionObj.viewMode = 'navigating';
+              return {
+                ok: true,
+                status: 200,
+                text: async () =>
+                  JSON.stringify({
+                    success: true,
+                    session: structuredClone(sessionObj),
+                    targetItem: sessionObj.items[sessionObj.currentIndex],
+                    changed: true,
+                    boundary: null,
+                  }),
+              };
+            }
             return {
               ok: true,
               status: 200,
@@ -306,10 +322,31 @@ test('MV3 background.js runtime: same-tab chrome.tabs.update, immediate Hub reco
                   success: true,
                   session: structuredClone(sessionObj),
                   targetItem: sessionObj.items[sessionObj.currentIndex],
-                  changed: true,
-                  boundary: null,
+                  changed: false,
+                  boundary: 'end',
+                  boundaryMessage: 'Fim da lista. Use Anterior ou Listagem.',
                 }),
             };
+          }
+        }
+        if (url.includes('/reorder')) {
+          const body = JSON.parse(opts.body);
+          const activeId = sessionObj.items[sessionObj.currentIndex]?.pwaId;
+          const [moved] = sessionObj.items.splice(body.fromIndex, 1);
+          sessionObj.items.splice(body.toIndex, 0, moved);
+          sessionObj.currentIndex = sessionObj.items.findIndex((it) => it.pwaId === activeId);
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ success: true, changed: true, session: structuredClone(sessionObj) }),
+          };
+        }
+        if (url.includes('/record-navigation')) {
+          const body = JSON.parse(opts.body);
+          recordedPayloads.push(body);
+          const match = sessionObj.items.find((it) => it.pwaId === body.pwaId);
+          if (match) {
+            match.status = body.ok ? 'accessed' : 'failed';
           }
           return {
             ok: true,
@@ -318,131 +355,150 @@ test('MV3 background.js runtime: same-tab chrome.tabs.update, immediate Hub reco
               JSON.stringify({
                 success: true,
                 session: structuredClone(sessionObj),
-                targetItem: sessionObj.items[sessionObj.currentIndex],
-                changed: false,
-                boundary: 'end',
-                boundaryMessage: 'Fim da lista. Use Anterior ou Listagem.',
+                matchedItem: match || null,
+                markedAccessed: Boolean(body.ok),
+                item: match ? { id: match.pwaId, accessCount: body.ok ? 1 : 0 } : null,
               }),
           };
         }
-      }
-      if (url.includes('/record-navigation')) {
-        const body = JSON.parse(opts.body);
-        recordedPayloads.push(body);
-        const match = sessionObj.items.find((it) => it.pwaId === body.pwaId);
-        if (match && body.ok) match.status = 'accessed';
-        return {
-          ok: true,
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              success: true,
-              session: structuredClone(sessionObj),
-              matchedItem: match || null,
-              markedAccessed: Boolean(body.ok),
-              item: match ? { id: match.pwaId, accessCount: 1 } : null,
-            }),
-        };
-      }
-      return { ok: true, status: 200, text: async () => '{}' };
-    },
-    chrome: {
-      runtime: {
-        lastError: null,
-        onMessage: { addListener: (fn) => { messageListener = fn; } },
-        onInstalled: { addListener: () => {} },
+        return { ok: true, status: 200, text: async () => '{}' };
       },
-      storage: {
-        local: {
-          get: (keys, cb) => cb({ ...store }),
-          set: (obj, cb) => {
-            Object.assign(store, obj);
-            cb && cb();
+      chrome: {
+        runtime: {
+          lastError: null,
+          onMessage: { addListener: (fn) => { messageListener = fn; } },
+          onInstalled: { addListener: () => {} },
+        },
+        storage: {
+          local: {
+            get: (keys, cb) => cb({ ...store }),
+            set: (obj, cb) => {
+              Object.assign(store, obj);
+              cb && cb();
+            },
           },
         },
-      },
-      tabs: {
-        query: async () => [{ id: 77, windowId: 10, url: 'http://127.0.0.1:3000/?workSession=ws_sim_1' }],
-        get: async (id) => ({ id, windowId: 10 }),
-        update: async (id, props) => {
-          tabsUpdated.push({ id, ...props });
-          return { id, windowId: 10, url: props.url };
+        tabs: {
+          query: async () => [{ id: 77, windowId: 10, url: 'http://127.0.0.1:3000/?workSession=ws_sim_1' }],
+          get: async (id) => ({ id, windowId: 10 }),
+          update: async (id, props) => {
+            tabsUpdated.push({ id, ...props });
+            return { id, windowId: 10, url: props.url };
+          },
+          sendMessage: (_tabId, _msg, cb) => cb && cb(),
+          onUpdated: { addListener: (fn) => { tabUpdatedListener = fn; } },
+          onRemoved: { addListener: () => {} },
         },
-        sendMessage: (_tabId, _msg, cb) => cb && cb(),
-      },
-      windows: {
-        update: async () => ({}),
-        create: async (opts) => {
-          windowsCreated.push(opts);
-          return { id: 99, tabs: [] };
+        windows: {
+          update: async () => ({}),
+          create: async (opts) => {
+            windowsCreated.push(opts);
+            return { id: 99, tabs: [] };
+          },
+        },
+        scripting: {
+          executeScript: async () => [{ result: typingReturn }],
+        },
+        commands: {
+          onCommand: { addListener: (fn) => { commandListener = fn; } },
+        },
+        webNavigation: {
+          onCommitted: { addListener: (fn) => { committedListener = fn; } },
+          onCompleted: { addListener: (fn) => { completedListener = fn; } },
+          onHistoryStateUpdated: { addListener: (fn) => { historyStateListener = fn; } },
+          onErrorOccurred: { addListener: (fn) => { errorOccurredListener = fn; } },
         },
       },
-      scripting: {
-        executeScript: async () => [{ result: typingReturn }],
-      },
-      commands: {
-        onCommand: { addListener: (fn) => { commandListener = fn; } },
-      },
-      webNavigation: {
-        onBeforeNavigate: { addListener: (fn) => { beforeNavigateListener = fn; } },
-      },
-      tabsOnRemoved: null,
-    },
-  };
-  sandbox.chrome.tabs.onRemoved = { addListener: () => {} };
-  sandbox.globalThis = sandbox;
+    };
+    sb.globalThis = sb;
+    vm.runInNewContext(orientationSrc + '\n' + bgSrc, sb);
+  }
 
-  vm.runInNewContext(orientationSrc + '\n' + bgSrc, sandbox);
+  createSandbox();
 
   const sendMsg = (msg, senderTab = { id: 77, windowId: 10 }) =>
     new Promise((resolve) => {
       messageListener(msg, { tab: senderTab }, resolve);
     });
 
-  // 1. Bind active tab
+  // 1. Bind active tab with autostart: true -> immediately calls chrome.tabs.update for p1 WITHOUT recording access yet
   const bindRes = await sendMsg({
     type: 'HUBPWA_BIND_WORK_TAB',
     sessionId: 'ws_sim_1',
     profileDirectory: 'Profile 5',
+    autostart: true,
     session: structuredClone(sessionObj),
   });
   assert.equal(bindRes.ok, true);
+  assert.equal(tabsUpdated.length, 1);
+  assert.equal(tabsUpdated[0].url, 'https://site1.example.com');
+  assert.equal(recordedPayloads.length, 0); // NOT prematurely recorded before load completion!
+  assert.equal(windowsCreated.length, 0);
 
-  // 2. Typing guard blocks Alt+Shift+Right shortcut when typingReturn is true
+  // 2. net::ERR_ABORTED during redirect must be ignored
+  errorOccurredListener({ tabId: 77, frameId: 0, error: 'net::ERR_ABORTED', url: 'https://site1.example.com' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(recordedPayloads.length, 0);
+
+  // 3. Simulate Service Worker restart mid-navigation (reload background.js into same chrome.storage store),
+  // then fire onCommitted + onCompleted + duplicate tabs.onUpdated -> records p1 ONCE with redirected URL!
+  createSandbox();
+  committedListener({ tabId: 77, frameId: 0, url: 'https://site1.example.com/lobby' });
+  completedListener({ tabId: 77, frameId: 0, url: 'https://site1.example.com/lobby' });
+  tabUpdatedListener(77, { status: 'complete' }, { id: 77, url: 'https://site1.example.com/lobby' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(recordedPayloads.length, 1);
+  assert.equal(recordedPayloads[0].pwaId, 'p1');
+  assert.equal(recordedPayloads[0].ok, true);
+  assert.equal(recordedPayloads[0].finalUrl, 'https://site1.example.com/lobby');
+  assert.equal(recordedPayloads[0].profileDirectory, 'Profile 5');
+
+  // 4. Typing guard blocks Alt+Shift+Right shortcut when typingReturn is true
   typingReturn = true;
   commandListener('hubpwa-next-url');
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(tabsUpdated.length, 0);
-
-  // 3. Shortcut navigates same tab via chrome.tabs.update and immediately records access for p1 + Profile 5
-  typingReturn = false;
-  commandListener('hubpwa-next-url');
-  await new Promise((r) => setTimeout(r, 40));
   assert.equal(tabsUpdated.length, 1);
-  assert.equal(tabsUpdated[0].id, 77);
-  assert.equal(tabsUpdated[0].url, 'https://site1.example.com');
-  assert.equal(windowsCreated.length, 0);
-  assert.equal(recordedPayloads.length, 1);
-  assert.equal(recordedPayloads[0].pwaId, 'p1');
-  assert.equal(recordedPayloads[0].profileDirectory, 'Profile 5');
 
-  // 4. Advance to item 2 -> updates tab 77 and records p2
+  // 5. Advance to p2 and simulate DNS error -> records ok: false, NEVER ok: true
+  typingReturn = false;
   commandListener('hubpwa-next-url');
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(tabsUpdated.length, 2);
   assert.equal(tabsUpdated[1].url, 'https://site2.example.com');
+  errorOccurredListener({ tabId: 77, frameId: 0, error: 'net::ERR_NAME_NOT_RESOLVED', url: 'https://site2.example.com' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(recordedPayloads.length, 2);
   assert.equal(recordedPayloads[1].pwaId, 'p2');
+  assert.equal(recordedPayloads[1].ok, false);
+  assert.match(recordedPayloads[1].errorMessage, /ERR_NAME_NOT_RESOLVED/);
 
-  // 5. Next past end hits boundary: NO extra chrome.tabs.update, stores lastError boundary notice
+  // 6. Reorder p2 (index 1) -> index 2 via HUBPWA_REORDER_SESSION preserves p2 active identity & counter 3/3
+  const reordRes = await sendMsg({
+    type: 'HUBPWA_REORDER_SESSION',
+    sessionId: 'ws_sim_1',
+    fromIndex: 1,
+    toIndex: 2,
+  });
+  assert.equal(reordRes.ok, true);
+  assert.equal(reordRes.session.currentIndex, 2);
+  assert.deepEqual(
+    Array.from(reordRes.session.items, (it) => it.pwaId),
+    ['p1', 'p3', 'p2']
+  );
+
+  // 7. Next past end hits boundary: NO extra chrome.tabs.update, stores lastError boundary notice
   commandListener('hubpwa-next-url');
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(tabsUpdated.length, 2);
   assert.match(store.hubpwa_active_work_session_v1.lastError, /Fim da lista/);
 
-  // 6. GET_COUNTER confirms controlled tab counter matches 2 / 2
+  // 8. Save HUD position & GET_COUNTER check
+  await sendMsg({ type: 'HUBPWA_SET_HUD_POSITION', position: { x: 140, y: 92 } });
+  assert.deepEqual({ ...store.hubpwa_hud_position_v1 }, { x: 140, y: 92 });
   const counterRes = await sendMsg({ type: 'HUBPWA_GET_COUNTER' });
   assert.equal(counterRes.visible, true);
-  assert.equal(counterRes.index, 2);
-  assert.equal(counterRes.total, 2);
-  assert.ok(beforeNavigateListener);
+  assert.equal(counterRes.index, 3);
+  assert.equal(counterRes.total, 3);
+  assert.ok(historyStateListener);
 });
+

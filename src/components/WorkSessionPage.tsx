@@ -644,7 +644,7 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
   );
 
   const handleRecordEffectiveNavigation = useCallback(
-    async (ok: boolean, finalUrl?: string, errorMessage?: string) => {
+    async (ok: boolean, finalUrl?: string, errorMessage?: string, forceFailure: boolean = false) => {
       if (!session || !activeSessionItem) return;
       const res = await fetch(
         `/api/work-sessions/${encodeURIComponent(session.id)}/record-navigation`,
@@ -657,6 +657,7 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
             ok,
             finalUrl: finalUrl || activeSessionItem.url,
             errorMessage,
+            forceFailure,
           }),
         }
       );
@@ -1462,21 +1463,12 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
                       </div>
 
                       {activeSessionItem && session.viewMode !== 'list' && (
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            data-testid="work-session-confirm-access-btn"
-                            onClick={() => void handleRecordEffectiveNavigation(true)}
-                            className="h-7 px-2 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer"
-                          >
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>Confirmar</span>
-                          </button>
+                        <div>
                           <button
                             type="button"
                             data-testid="work-session-mark-failed-btn"
-                            onClick={() => void handleRecordEffectiveNavigation(false, undefined, 'Falha manual')}
-                            className="h-7 px-2 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer"
+                            onClick={() => void handleRecordEffectiveNavigation(false, undefined, 'Falha manual', true)}
+                            className="w-full h-7 px-2 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer"
                           >
                             <AlertTriangle className="w-3 h-3" />
                             <span>Marcar Falha</span>
@@ -1868,9 +1860,6 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
                   <a
                     href={normalizeLaunchUrl(displayUrl) || displayUrl}
                     data-testid="work-session-direct-link"
-                    onClick={() => {
-                      void handleRecordEffectiveNavigation(true, normalizeLaunchUrl(displayUrl) || displayUrl);
-                    }}
                     className="h-8 px-3 rounded-md bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
@@ -1879,19 +1868,9 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
 
                   <button
                     type="button"
-                    data-testid="work-session-confirm-btn"
-                    onClick={() => void handleRecordEffectiveNavigation(true)}
-                    className="h-8 px-3 rounded-md bg-emerald-400 hover:bg-emerald-300 text-neutral-950 font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Confirmar Acesso</span>
-                  </button>
-
-                  <button
-                    type="button"
                     data-testid="work-session-fail-btn"
                     onClick={() =>
-                      void handleRecordEffectiveNavigation(false, undefined, 'Falha informada pelo usuário')
+                      void handleRecordEffectiveNavigation(false, undefined, 'Falha informada pelo usuário', true)
                     }
                     className="h-8 px-3 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >

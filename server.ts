@@ -60,6 +60,8 @@ import {
   endWorkSessionState,
   navigateWorkSession,
   recordWorkSessionNavigation,
+  reorderWorkSessionByPwaIds,
+  reorderWorkSessionItems,
   resolveItemProfileDirectory,
   syncItemEditsIntoSession,
   validateSessionSingleProfile,
@@ -2451,14 +2453,19 @@ app.patch('/api/pwas/:id', (req, res) => {
     if (typeof patch.group === 'string' && patch.group.trim()) {
       const cleanGroup = patch.group.trim();
       next.group = cleanGroup;
-      next.category = cleanGroup;
+      if (typeof patch.category !== 'string' && !next.category) {
+        next.category = cleanGroup;
+      }
       if (Array.isArray(db.groups) && !db.groups.includes(cleanGroup)) {
         db.groups.push(cleanGroup);
       }
-    } else if (typeof patch.category === 'string' && patch.category.trim()) {
+    }
+    if (typeof patch.category === 'string' && patch.category.trim()) {
       const cleanCat = patch.category.trim();
       next.category = cleanCat;
-      next.group = cleanCat;
+      if (!next.group) {
+        next.group = cleanCat;
+      }
       if (Array.isArray(db.groups) && !db.groups.includes(cleanCat)) {
         db.groups.push(cleanCat);
       }
@@ -4039,13 +4046,14 @@ app.post('/api/work-sessions', async (req, res) => {
 
     const session = createWorkSessionState(selectedItems, {
       profileOverride: resolvedProfile,
+      startImmediately: selectedItems.length > 0,
     });
     if (!db.workSessions) db.workSessions = {};
     db.workSessions[session.id] = session;
     saveServerDb(db);
 
     const localPort = req.socket?.localPort || PORT;
-    const workPagePath = `/?workSession=${encodeURIComponent(session.id)}`;
+    const workPagePath = `/?workSession=${encodeURIComponent(session.id)}&autostart=1`;
     const workPageUrl = `http://127.0.0.1:${localPort}${workPagePath}`;
 
     let launchedNative = false;
@@ -4132,6 +4140,40 @@ app.post('/api/work-sessions/:id/navigate', (req, res) => {
   });
 });
 
+app.post('/api/work-sessions/:id/reorder', (req, res) => {
+  const db = getDb();
+  const id = String(req.params.id || '').trim();
+  const existing = db.workSessions?.[id];
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
+  }
+  if (existing.status === 'ended') {
+    return res.status(409).json({ success: false, error: 'Sessão já encerrada.' });
+  }
+
+  const { fromIndex, toIndex, orderedPwaIds } = req.body || {};
+  let result: { session: WorkSession; changed: boolean };
+  if (Array.isArray(orderedPwaIds)) {
+    result = reorderWorkSessionByPwaIds(existing, orderedPwaIds);
+  } else if (typeof fromIndex === 'number' && typeof toIndex === 'number') {
+    result = reorderWorkSessionItems(existing, fromIndex, toIndex);
+  } else {
+    return res.status(400).json({ success: false, error: 'Parâmetros de reordenação inválidos.' });
+  }
+
+  if (result.changed) {
+    db.workSessions![id] = result.session;
+    saveServerDb(db);
+    broadcastHubEvent('work_session_updated', { session: result.session });
+  }
+
+  return res.json({
+    success: true,
+    changed: result.changed,
+    session: result.session,
+  });
+});
+
 app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
   const db = getDb();
   const id = String(req.params.id || '').trim();
@@ -4140,7 +4182,7 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
     return res.status(404).json({ success: false, error: 'Sessão não encontrada.' });
   }
 
-  const { pwaId, index, ok, finalUrl, errorMessage, navToken, profileDirectory } = req.body || {};
+  const { pwaId, index, ok, finalUrl, errorMessage, navToken, profileDirectory, forceFailure } = req.body || {};
   if (typeof profileDirectory === 'string' && profileDirectory.trim()) {
     const reqProf = resolveItemProfileDirectory({ profileDirectory });
     const sessionProf = resolveItemProfileDirectory({ profileDirectory: existing.profileDirectory });
@@ -4176,6 +4218,7 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
     ok: Boolean(ok),
     finalUrl: typeof finalUrl === 'string' ? finalUrl : undefined,
     errorMessage: typeof errorMessage === 'string' ? errorMessage : undefined,
+    forceFailureStatus: Boolean(forceFailure),
     now,
   });
   if (!recorded.matchedItem) {

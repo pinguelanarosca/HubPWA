@@ -9,6 +9,7 @@ importScripts('src/orientationCore.js');
   var STORAGE_SESSION_KEY = 'hubpwa_active_work_session_v1';
   var STORAGE_HUB_ORIGIN_KEY = 'hubpwa_hub_origin_v1';
   var STORAGE_HUD_EXPANDED_KEY = 'hubpwa_hud_expanded_v1';
+  var STORAGE_HUD_POSITION_KEY = 'hubpwa_hud_position_v1';
 
   var orientationMachine = new HubPWAOrientationCore.OrientationTabStateMachine();
   var operationQueue = Promise.resolve();
@@ -458,8 +459,9 @@ importScripts('src/orientationCore.js');
       if (!wsData || !wsData.session) return;
 
       var session = wsData.session;
+      var binding = await loadSavedBinding();
       if (session.status !== 'active') {
-        if (activeSessionBinding && activeSessionBinding.sessionId === sessionId) {
+        if (binding && binding.sessionId === sessionId) {
           stopHubSseStream();
           await saveBinding(null);
         }
@@ -475,9 +477,9 @@ importScripts('src/orientationCore.js');
         return;
       }
 
-      if (activeSessionBinding && activeSessionBinding.sessionId === sessionId) {
-        activeSessionBinding.sessionSnapshot = session;
-        saveBinding(activeSessionBinding).catch(function () {});
+      if (binding && binding.sessionId === sessionId) {
+        binding.sessionSnapshot = session;
+        saveBinding(binding).catch(function () {});
       }
 
       var curIcon = '';
@@ -557,7 +559,7 @@ importScripts('src/orientationCore.js');
               evName === 'state_updated' ||
               evName === 'extension_config_updated'
             ) {
-              var binding = activeSessionBinding;
+              var binding = await loadSavedBinding();
               if (binding && binding.tabId && binding.sessionId === sessionId) {
                 chrome.tabs.sendMessage(
                   binding.tabId,
@@ -580,8 +582,10 @@ importScripts('src/orientationCore.js');
     })();
   }
 
-  // Reference pattern: immediately record visit into HubPWA storage upon chrome.tabs.update acceptance
-  // strictly honoring pwaId and profileDirectory so duplicate URLs on other profiles are never altered.
+  /**
+   * Records navigation outcome in HubPWA storage ONLY after technical confirmation
+   * (or explicit error/failure), strictly isolating pwaId and profileDirectory.
+   */
   async function recordAccessImmediateInHub(binding, payload) {
     if (!binding || !binding.sessionId || !payload || !payload.pwaId) return null;
     try {
@@ -597,14 +601,18 @@ importScripts('src/orientationCore.js');
             ok: payload.ok !== false,
             finalUrl: payload.finalUrl,
             errorMessage: payload.errorMessage,
+            forceFailure: Boolean(payload.forceFailure),
           }),
         }
       );
 
-      if (recRes && recRes.session && activeSessionBinding && activeSessionBinding.sessionId === binding.sessionId) {
-        activeSessionBinding.sessionSnapshot = recRes.session;
-        activeSessionBinding.lastError = '';
-        await saveBinding(activeSessionBinding);
+      var latestBinding = await loadSavedBinding();
+      if (recRes && recRes.session && latestBinding && latestBinding.sessionId === binding.sessionId) {
+        latestBinding.sessionSnapshot = recRes.session;
+        if (payload.ok !== false) {
+          latestBinding.lastError = '';
+        }
+        await saveBinding(latestBinding);
       }
 
       if (binding.tabId && recRes) {
@@ -631,7 +639,6 @@ importScripts('src/orientationCore.js');
     var binding = await loadSavedBinding();
     var fromShortcut = Boolean(options && options.fromShortcut);
 
-    // Check typing BEFORE touching Hub queue if shortcut triggered
     if (fromShortcut && binding && Number.isInteger(binding.tabId)) {
       if (await isTypingInTab(binding.tabId)) {
         return { ok: true, skippedTyping: true, session: binding.sessionSnapshot || null };
@@ -691,9 +698,12 @@ importScripts('src/orientationCore.js');
           : {
               pwaId: targetItem.pwaId,
               index: session.currentIndex,
-              url: targetUrl,
+              targetUrl: targetUrl,
               navToken: navToken,
               requestedAt: Date.now(),
+              committed: false,
+              committedUrl: '',
+              completed: false,
             },
     });
 
@@ -722,17 +732,8 @@ importScripts('src/orientationCore.js');
       throw navErr;
     }
 
-    if (action !== 'list' && targetItem && targetItem.pwaId) {
-      await recordAccessImmediateInHub(nextBinding, {
-        pwaId: targetItem.pwaId,
-        index: session.currentIndex,
-        navToken: navToken,
-        ok: true,
-        finalUrl: targetUrl,
-      });
-    }
-
-    return Object.assign({}, res, { tabId: tab.id, windowId: tab.windowId });
+    // Access will be automatically confirmed upon real technical completion (onCommitted + onCompleted / tabs.onUpdated)
+    return Object.assign({}, res, { tabId: tab.id, windowId: tab.windowId, navToken: navToken });
   }
 
   async function navigateTabDirectlyToUrl(msg, sender) {
@@ -772,30 +773,41 @@ importScripts('src/orientationCore.js');
           : {
               pwaId: msg.pwaId,
               index: typeof msg.index === 'number' ? msg.index : 0,
-              url: msg.url,
+              targetUrl: msg.url,
               navToken: navToken,
               requestedAt: Date.now(),
+              committed: false,
+              committedUrl: '',
+              completed: false,
             },
     });
 
     await saveBinding(nextBinding);
 
-    await chrome.tabs.update(tab.id, { url: msg.url, active: true });
-    if (tab.windowId) {
-      chrome.windows.update(tab.windowId, { focused: true }).catch(function () {});
+    try {
+      await chrome.tabs.update(tab.id, { url: msg.url, active: true });
+      if (tab.windowId) {
+        chrome.windows.update(tab.windowId, { focused: true }).catch(function () {});
+      }
+    } catch (navErr) {
+      var errText = 'Não foi possível navegar: ' + (navErr && navErr.message ? navErr.message : String(navErr));
+      nextBinding.lastError = errText;
+      nextBinding.pendingNav = null;
+      await saveBinding(nextBinding);
+      if (!isList && msg.pwaId && nextBinding.sessionId) {
+        await recordAccessImmediateInHub(nextBinding, {
+          pwaId: msg.pwaId,
+          index: typeof msg.index === 'number' ? msg.index : 0,
+          navToken: navToken,
+          ok: false,
+          finalUrl: msg.url,
+          errorMessage: errText,
+        });
+      }
+      throw navErr;
     }
 
-    if (!isList && msg.pwaId && nextBinding.sessionId) {
-      await recordAccessImmediateInHub(nextBinding, {
-        pwaId: msg.pwaId,
-        index: typeof msg.index === 'number' ? msg.index : 0,
-        navToken: navToken,
-        ok: true,
-        finalUrl: msg.url,
-      });
-    }
-
-    return { ok: true, handled: true, tabId: tab.id, windowId: tab.windowId };
+    return { ok: true, handled: true, tabId: tab.id, windowId: tab.windowId, navToken: navToken };
   }
 
   async function endBoundSession(sessionId) {
@@ -817,7 +829,7 @@ importScripts('src/orientationCore.js');
     return res;
   }
 
-  // Reference pattern: find matching item strictly within the active session (preserving identity + profileDirectory)
+  // Strictly match inside the active session (preserving identity + profileDirectory)
   function findMatchingSessionItem(session, loadedUrl) {
     if (!session || !Array.isArray(session.items) || session.items.length === 0) return null;
     var normalized = normalizeVisitUrl(loadedUrl);
@@ -858,40 +870,191 @@ importScripts('src/orientationCore.js');
     }
   }
 
-  // Automatic recognition of manual navigations inside the bound session tab
-  async function handleManualNavigation(details) {
+  function urlsShareHostname(urlA, urlB) {
+    try {
+      var a = new URL(urlA);
+      var b = new URL(urlB);
+      return normalizeHostname(a.hostname) === normalizeHostname(b.hostname);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  async function handleNavCommitted(details) {
     if (!details || details.frameId !== 0 || details.documentLifecycle === 'prerender') return;
-    if (!details.url || details.url.indexOf('chrome-error://') === 0 || isHubInternalUrl(details.url)) return;
 
     var binding = await loadSavedBinding();
     if (!binding || !binding.sessionId || binding.tabId !== details.tabId) return;
-    var session = binding.sessionSnapshot;
-    if (!session || session.status !== 'active') return;
 
-    // Avoid duplicate calls right after programmatic queue chrome.tabs.update
-    if (binding.pendingNav && Date.now() - binding.pendingNav.requestedAt < 3500) {
+    if (details.url && details.url.indexOf('chrome-error://') === 0) {
+      if (binding.pendingNav && !binding.pendingNav.completed && binding.lastConfirmedNavToken !== binding.pendingNav.navToken) {
+        var failedPending = binding.pendingNav;
+        binding.pendingNav = null;
+        binding.lastConfirmedNavToken = failedPending.navToken;
+        binding.lastError = 'Falha ao carregar página (' + details.url + ')';
+        await saveBinding(binding);
+        await recordAccessImmediateInHub(binding, {
+          pwaId: failedPending.pwaId,
+          index: failedPending.index,
+          navToken: failedPending.navToken,
+          ok: false,
+          finalUrl: failedPending.targetUrl || details.url,
+          errorMessage: binding.lastError,
+        });
+      }
       return;
     }
 
-    var match = findMatchingSessionItem(session, details.url);
+    if (!normalizeVisitUrl(details.url) || isHubInternalUrl(details.url)) return;
+
+    if (binding.pendingNav && !binding.pendingNav.completed) {
+      binding.pendingNav.committed = true;
+      binding.pendingNav.committedUrl = details.url;
+      await saveBinding(binding);
+    }
+  }
+
+  async function handleNavCompleted(tabId, rawUrl, source) {
+    var normalized = normalizeVisitUrl(rawUrl);
+    if (!normalized || rawUrl.indexOf('chrome-error://') === 0 || isHubInternalUrl(normalized)) return;
+
+    var binding = await loadSavedBinding();
+    if (!binding || !binding.sessionId || binding.tabId !== tabId) return;
+    var session = binding.sessionSnapshot;
+    if (!session || session.status !== 'active') return;
+
+    var pending = binding.pendingNav;
+    if (pending && !pending.completed) {
+      // If tabs.onUpdated fires before onCommitted for a stale page, wait unless host matches or webNavigation fired
+      if (
+        source === 'tabs_updated' &&
+        !pending.committed &&
+        !urlsShareHostname(normalized, pending.targetUrl)
+      ) {
+        return;
+      }
+      if (binding.lastConfirmedNavToken === pending.navToken) {
+        binding.pendingNav = null;
+        await saveBinding(binding);
+        return;
+      }
+
+      binding.pendingNav = null;
+      binding.lastConfirmedNavToken = pending.navToken;
+      binding.lastConfirmedAt = Date.now();
+      binding.lastConfirmedPwaId = pending.pwaId;
+      await saveBinding(binding);
+
+      await recordAccessImmediateInHub(binding, {
+        pwaId: pending.pwaId,
+        index: pending.index,
+        navToken: pending.navToken,
+        ok: true,
+        finalUrl: normalized,
+      });
+      return;
+    }
+
+    // Manual navigation or SPA route completion inside the bound session tab (without pendingNav)
+    var match = findMatchingSessionItem(session, normalized);
     if (!match) return;
 
+    var nowMs = Date.now();
+    if (
+      binding.lastConfirmedPwaId === match.item.pwaId &&
+      binding.lastConfirmedAt &&
+      nowMs - binding.lastConfirmedAt < 1800
+    ) {
+      return;
+    }
+
     var manualToken =
-      'manual_' + details.tabId + '_' + match.item.pwaId + '_' + Math.floor(Date.now() / 2000);
+      'manual_' + tabId + '_' + match.item.pwaId + '_' + Math.floor(nowMs / 3000);
+    if (binding.lastConfirmedNavToken === manualToken) return;
+
+    binding.lastConfirmedNavToken = manualToken;
+    binding.lastConfirmedAt = nowMs;
+    binding.lastConfirmedPwaId = match.item.pwaId;
+    await saveBinding(binding);
+
     await recordAccessImmediateInHub(binding, {
       pwaId: match.item.pwaId,
       index: match.index,
       navToken: manualToken,
       ok: true,
-      finalUrl: details.url,
+      finalUrl: normalized,
     });
   }
 
-  chrome.webNavigation.onBeforeNavigate.addListener(function (details) {
-    serialize(function () {
-      return handleManualNavigation(details);
-    }).catch(function () {});
-  });
+  async function handleNavError(details) {
+    if (!details || details.frameId !== 0 || details.documentLifecycle === 'prerender') return;
+    // Chrome emits net::ERR_ABORTED routinely on redirects or rapid Next/Prev tab reuse — never treat as failure
+    if (details.error === 'net::ERR_ABORTED') return;
+
+    var binding = await loadSavedBinding();
+    if (!binding || !binding.sessionId || binding.tabId !== details.tabId) return;
+
+    if (binding.pendingNav && !binding.pendingNav.completed && binding.lastConfirmedNavToken !== binding.pendingNav.navToken) {
+      var pending = binding.pendingNav;
+      binding.pendingNav = null;
+      binding.lastConfirmedNavToken = pending.navToken;
+      binding.lastError = 'Falha ao carregar: ' + (details.error || 'Erro de rede');
+      await saveBinding(binding);
+
+      await recordAccessImmediateInHub(binding, {
+        pwaId: pending.pwaId,
+        index: pending.index,
+        navToken: pending.navToken,
+        ok: false,
+        finalUrl: details.url || pending.targetUrl,
+        errorMessage: details.error || 'Falha ao carregar página',
+      });
+    }
+  }
+
+  if (chrome.webNavigation) {
+    if (chrome.webNavigation.onCommitted) {
+      chrome.webNavigation.onCommitted.addListener(function (details) {
+        serialize(function () {
+          return handleNavCommitted(details);
+        }).catch(function () {});
+      });
+    }
+    if (chrome.webNavigation.onCompleted) {
+      chrome.webNavigation.onCompleted.addListener(function (details) {
+        if (!details || details.frameId !== 0 || details.documentLifecycle === 'prerender') return;
+        serialize(function () {
+          return handleNavCompleted(details.tabId, details.url, 'web_nav_completed');
+        }).catch(function () {});
+      });
+    }
+    if (chrome.webNavigation.onHistoryStateUpdated) {
+      chrome.webNavigation.onHistoryStateUpdated.addListener(function (details) {
+        if (!details || details.frameId !== 0 || details.documentLifecycle === 'prerender') return;
+        serialize(function () {
+          return handleNavCompleted(details.tabId, details.url, 'history_state');
+        }).catch(function () {});
+      });
+    }
+    if (chrome.webNavigation.onErrorOccurred) {
+      chrome.webNavigation.onErrorOccurred.addListener(function (details) {
+        serialize(function () {
+          return handleNavError(details);
+        }).catch(function () {});
+      });
+    }
+  }
+
+  if (chrome.tabs && chrome.tabs.onUpdated) {
+    chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+      if (!changeInfo || changeInfo.status !== 'complete') return;
+      var targetUrl = (tab && tab.url) || changeInfo.url || '';
+      if (!targetUrl) return;
+      serialize(function () {
+        return handleNavCompleted(tabId, targetUrl, 'tabs_updated');
+      }).catch(function () {});
+    });
+  }
 
   chrome.tabs.onRemoved.addListener(function (tabId) {
     orientationMachine.removeTab(tabId);
@@ -935,7 +1098,7 @@ importScripts('src/orientationCore.js');
       if (msg.type === 'HUBPWA_PING') {
         return {
           ok: true,
-          version: '1.1.0',
+          version: '1.2.0',
           tabId: tabId || null,
           windowId: sender && sender.tab ? sender.tab.windowId : null,
         };
@@ -963,6 +1126,7 @@ importScripts('src/orientationCore.js');
           pendingNav: null,
         });
         await saveBinding(nextBinding);
+
         if (sessionId) {
           ensureHubSseStream(sessionId);
           hubFetch('/api/work-sessions/' + encodeURIComponent(sessionId) + '/bind-window', {
@@ -972,6 +1136,54 @@ importScripts('src/orientationCore.js');
               tabId: nextBinding.tabId,
             }),
           }).catch(function () {});
+
+          // Direct launch onto the 1st URL when Chrome opens ?workSession=...&autostart=1
+          if (msg.autostart && nextBinding.tabId && nextBinding.autostartedSessionId !== sessionId) {
+            var sess = nextBinding.sessionSnapshot;
+            if (!sess || !Array.isArray(sess.items) || sess.items.length === 0) {
+              try {
+                var fetched = await hubFetch('/api/work-sessions/' + encodeURIComponent(sessionId));
+                if (fetched && fetched.session) sess = fetched.session;
+              } catch (_e) {}
+            }
+            if (sess && sess.status === 'active' && Array.isArray(sess.items) && sess.items.length > 0) {
+              var startIdx =
+                sess.currentIndex >= 0 && sess.currentIndex < sess.items.length ? sess.currentIndex : 0;
+              var firstItem = sess.items[startIdx];
+              if (firstItem && firstItem.url) {
+                var autoToken = createNavToken();
+                nextBinding.sessionSnapshot = sess;
+                nextBinding.profileDirectory = sess.profileDirectory || nextBinding.profileDirectory;
+                nextBinding.autostartedSessionId = sessionId;
+                nextBinding.pendingNav = {
+                  pwaId: firstItem.pwaId,
+                  index: startIdx,
+                  targetUrl: firstItem.url,
+                  navToken: autoToken,
+                  requestedAt: Date.now(),
+                  committed: false,
+                  committedUrl: '',
+                  completed: false,
+                };
+                await saveBinding(nextBinding);
+                try {
+                  await chrome.tabs.update(nextBinding.tabId, { url: firstItem.url, active: true });
+                } catch (errAuto) {
+                  nextBinding.pendingNav = null;
+                  nextBinding.lastError = 'Não foi possível abrir URL inicial: ' + (errAuto && errAuto.message ? errAuto.message : String(errAuto));
+                  await saveBinding(nextBinding);
+                  await recordAccessImmediateInHub(nextBinding, {
+                    pwaId: firstItem.pwaId,
+                    index: startIdx,
+                    navToken: autoToken,
+                    ok: false,
+                    finalUrl: firstItem.url,
+                    errorMessage: nextBinding.lastError,
+                  });
+                }
+              }
+            }
+          }
         }
         return { ok: true, binding: nextBinding };
       }
@@ -986,13 +1198,66 @@ importScripts('src/orientationCore.js');
           existing.pendingNav = {
             pwaId: msg.pwaId,
             index: msg.index,
-            url: msg.url,
+            targetUrl: msg.url,
             navToken: msg.navToken || createNavToken(),
             requestedAt: Date.now(),
+            committed: false,
+            committedUrl: '',
+            completed: false,
           };
           await saveBinding(existing);
         }
         return { ok: true };
+      }
+
+      if (msg.type === 'HUBPWA_REORDER_SESSION' && msg.sessionId) {
+        var reBinding = await loadSavedBinding();
+        var reRes = await hubFetch(
+          '/api/work-sessions/' + encodeURIComponent(msg.sessionId) + '/reorder',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              fromIndex: msg.fromIndex,
+              toIndex: msg.toIndex,
+              orderedPwaIds: msg.orderedPwaIds,
+            }),
+          }
+        );
+        if (reRes && reRes.session && reBinding && reBinding.sessionId === msg.sessionId) {
+          reBinding.sessionSnapshot = reRes.session;
+          await saveBinding(reBinding);
+          if (reBinding.tabId) {
+            chrome.tabs.sendMessage(
+              reBinding.tabId,
+              { type: 'HUBPWA_SESSION_UPDATED', session: reRes.session },
+              function () {
+                void chrome.runtime.lastError;
+              }
+            );
+          }
+        }
+        return { ok: true, session: reRes && reRes.session ? reRes.session : null };
+      }
+
+      if (msg.type === 'HUBPWA_MARK_FAILURE' && msg.sessionId && msg.pwaId) {
+        var failBinding = await loadSavedBinding();
+        if (!failBinding || failBinding.sessionId !== msg.sessionId) {
+          failBinding = {
+            sessionId: msg.sessionId,
+            tabId: tabId || null,
+            profileDirectory: msg.profileDirectory || 'Default',
+          };
+        }
+        var failRes = await recordAccessImmediateInHub(failBinding, {
+          pwaId: msg.pwaId,
+          index: typeof msg.index === 'number' ? msg.index : undefined,
+          navToken: createNavToken(),
+          ok: false,
+          forceFailure: true,
+          finalUrl: msg.finalUrl || '',
+          errorMessage: msg.errorMessage || 'Falha manual',
+        });
+        return { ok: Boolean(failRes), data: failRes };
       }
 
       if (msg.type === 'HUBPWA_GET_COUNTER') {
@@ -1022,11 +1287,22 @@ importScripts('src/orientationCore.js');
         return { ok: true, hudExpanded: expanded };
       }
 
+      if (msg.type === 'HUBPWA_SET_HUD_POSITION') {
+        var pos = msg.position && typeof msg.position.x === 'number' && typeof msg.position.y === 'number'
+          ? { x: Math.round(msg.position.x), y: Math.round(msg.position.y) }
+          : null;
+        if (pos) {
+          await storageSet({ [STORAGE_HUD_POSITION_KEY]: pos });
+        }
+        return { ok: true, hudPosition: pos };
+      }
+
       if (msg.type === 'HUBPWA_GET_BOOTSTRAP') {
         var config = await migrateLegacyStorageIfNeeded();
         var binding = await loadSavedBinding();
-        var rawHud = await storageGet([STORAGE_HUD_EXPANDED_KEY]);
+        var rawHud = await storageGet([STORAGE_HUD_EXPANDED_KEY, STORAGE_HUD_POSITION_KEY]);
         var hudExpanded = Boolean(rawHud[STORAGE_HUD_EXPANDED_KEY]);
+        var hudPosition = rawHud[STORAGE_HUD_POSITION_KEY] || null;
 
         var isControlledTab = Boolean(
           binding &&
@@ -1061,6 +1337,7 @@ importScripts('src/orientationCore.js');
           tabId: tabId || null,
           isControlledTab: isControlledTab,
           hudExpanded: hudExpanded,
+          hudPosition: hudPosition,
           hubOrigin: cachedHubOrigin || DEFAULT_HUB_ORIGINS[0],
           config: config,
           binding: binding,

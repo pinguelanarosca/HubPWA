@@ -98,6 +98,10 @@ import {
   applyMarkdownAccessUpdates,
   extractPWAsToMarkdown,
 } from './utils/markdownExporter';
+import {
+  analyzeSelectionProfiles,
+  type SelectionProfileGroup,
+} from './utils/workSessionLogic';
 import { ArrowRight, PowerOff, AlertCircle, CheckCircle2, X } from 'lucide-react';
 
 export default function App() {
@@ -167,6 +171,9 @@ export default function App() {
     items: PWAItem[];
     mode: 'delete' | 'dedupe';
     dedupeGroups?: DedupePreviewGroup[];
+  } | null>(null);
+  const [mixedProfileModal, setMixedProfileModal] = useState<{
+    profiles: SelectionProfileGroup[];
   } | null>(null);
 
   // Non-blocking toast feedback
@@ -756,12 +763,8 @@ export default function App() {
     [selectedPwaIds, handleMoveToFolder, loadData]
   );
 
-  const handleStartWorkSession = useCallback(
-    async (selectedOnly: boolean = true) => {
-      const targetIds =
-        selectedOnly && selectedPwaIds.size > 0
-          ? Array.from(selectedPwaIds)
-          : filteredPwas.map((p) => p.id);
+  const launchWorkSessionWithIds = useCallback(
+    async (targetIds: string[]) => {
       if (targetIds.length === 0) {
         showToast('Selecione pelo menos uma PWA para iniciar a sessão de trabalho.', 'error');
         return;
@@ -798,7 +801,29 @@ export default function App() {
         setActivityStatus((s) => ({ ...s, isExecuting: false, executingLabel: null }));
       }
     },
-    [selectedPwaIds, filteredPwas, openWorkSessionView, showToast]
+    [openWorkSessionView, showToast]
+  );
+
+  const handleStartWorkSession = useCallback(
+    async (selectedOnly: boolean = true) => {
+      const targetIds =
+        selectedOnly && selectedPwaIds.size > 0
+          ? Array.from(selectedPwaIds)
+          : filteredPwas.map((p) => p.id);
+      if (targetIds.length === 0) {
+        showToast('Selecione pelo menos uma PWA para iniciar a sessão de trabalho.', 'error');
+        return;
+      }
+      const pwaById = new Map(pwas.map((p) => [p.id, p]));
+      const targetItems = targetIds.map((id) => pwaById.get(id)).filter((p): p is PWAItem => Boolean(p));
+      const profileAnalysis = analyzeSelectionProfiles(targetItems);
+      if (!profileAnalysis.valid && profileAnalysis.profiles.length > 1) {
+        setMixedProfileModal({ profiles: profileAnalysis.profiles });
+        return;
+      }
+      await launchWorkSessionWithIds(targetIds);
+    },
+    [selectedPwaIds, filteredPwas, pwas, showToast, launchWorkSessionWithIds]
   );
 
   const handleMarkAllToday = useCallback(async () => {
@@ -1600,6 +1625,89 @@ export default function App() {
             onConfirm={() => void handleConfirmDeleteOrDedupe()}
             onClose={() => setDeleteConfirmState(null)}
           />
+        )}
+
+        {mixedProfileModal && (
+          <div
+            data-testid="mixed-profile-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="mixed-profile-title"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+          >
+            <div className="w-full max-w-md rounded-xl border border-teal-500/35 bg-[#101319] shadow-2xl p-4 space-y-3 text-xs text-slate-200">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 id="mixed-profile-title" className="text-sm font-bold text-white">
+                    Perfis diferentes na seleção
+                  </h2>
+                  <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                    A sessão abre uma janela única no Chrome. Escolha qual perfil manter e desselecione os itens divergentes.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMixedProfileModal(null)}
+                  className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                  aria-label="Fechar aviso de perfis mistos"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2 max-h-64 overflow-y-auto">
+                {mixedProfileModal.profiles.map((grp) => (
+                  <div
+                    key={grp.profileDirectory}
+                    data-testid={`mixed-profile-option-${grp.profileDirectory}`}
+                    className="p-2.5 rounded-lg border border-white/10 bg-[#161b24] flex flex-col gap-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-teal-300">
+                        {grp.profileDirectory}
+                      </span>
+                      <span className="text-[11px] text-slate-400 tabular-nums">
+                        {grp.count} {grp.count === 1 ? 'PWA' : 'PWAs'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {grp.names.slice(0, 4).join(', ')}
+                      {grp.names.length > 4 ? ` +${grp.names.length - 4}` : ''}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid={`trim-to-profile-${grp.profileDirectory}`}
+                        onClick={() => {
+                          setSelectedPwaIds(new Set(grp.pwaIds));
+                          setMixedProfileModal(null);
+                          showToast(
+                            `Seleção filtrada para ${grp.profileDirectory} (${grp.count} ${grp.count === 1 ? 'item' : 'itens'}).`,
+                            'info'
+                          );
+                        }}
+                        className="flex-1 h-7 px-2.5 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200 font-medium cursor-pointer"
+                      >
+                        Desselecionar divergentes
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`trim-and-start-${grp.profileDirectory}`}
+                        onClick={() => {
+                          setSelectedPwaIds(new Set(grp.pwaIds));
+                          setMixedProfileModal(null);
+                          void launchWorkSessionWithIds(grp.pwaIds);
+                        }}
+                        className="flex-1 h-7 px-2.5 rounded bg-teal-400 hover:bg-teal-300 text-slate-950 font-bold cursor-pointer"
+                      >
+                        Manter e Iniciar
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
         )}
         </Suspense>
       </div>

@@ -435,3 +435,155 @@ test('Integration: same-URL PWAs across different profiles remain strictly isola
   assert.equal(p2.accessCount, 0);
   assert.equal(p2.lastAccessedDate, null);
 });
+
+test('Integration: Direct autostart URL, live queue reorder preserving active PWA & SSE, independent group/category PATCH, and forceFailure', async () => {
+  const seedItems = [
+    {
+      id: 'reord_1',
+      name: 'Reorder One',
+      url: 'https://r1.example.com',
+      category: 'Cat A',
+      group: 'Grp A',
+      notes: '',
+      profileDirectory: 'Profile 8',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'reord_2',
+      name: 'Reorder Two',
+      url: 'https://r2.example.com',
+      category: 'Cat B',
+      group: 'Grp B',
+      notes: '',
+      profileDirectory: 'Profile 8',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'reord_3',
+      name: 'Reorder Three',
+      url: 'https://r3.example.com',
+      category: 'Cat C',
+      group: 'Grp C',
+      notes: '',
+      profileDirectory: 'Profile 8',
+      lastAccessedDate: null,
+      accessCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+
+  const seedRes = await fetch(`${baseUrl}/api/pwas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: seedItems }),
+  });
+  assert.equal(seedRes.status, 200);
+
+  // Start session -> starts immediately in navigating mode at index 0 with autostart=1 URL
+  const startRes = await fetch(`${baseUrl}/api/work-sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pwaIds: ['reord_1', 'reord_2', 'reord_3'], openWindow: false }),
+  });
+  assert.equal(startRes.status, 200);
+  const startData = await startRes.json();
+  assert.equal(startData.session.viewMode, 'navigating');
+  assert.equal(startData.session.currentIndex, 0);
+  assert.match(startData.workPagePath, /autostart=1/);
+
+  const sessionId = startData.session.id;
+
+  // Jump to index 1 (reord_2 active)
+  await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/navigate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'jump', index: 1 }),
+  });
+
+  // Listen to SSE for work_session_updated
+  const sseCtrl = new AbortController();
+  const sseBuf: string[] = [];
+  const sseTask = fetch(`${baseUrl}/api/events`, { signal: sseCtrl.signal })
+    .then(async (res) => {
+      const reader = res.body?.getReader();
+      if (!reader) return;
+      const dec = new TextDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf.push(dec.decode(value));
+        if (sseBuf.join('').includes('work_session_updated')) break;
+      }
+    })
+    .catch(() => {});
+
+  // Reorder active item index 1 (reord_2) -> index 2 via POST /reorder
+  const reordRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/reorder`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fromIndex: 1, toIndex: 2 }),
+  });
+  assert.equal(reordRes.status, 200);
+  const reordData = await reordRes.json();
+  assert.equal(reordData.changed, true);
+  assert.deepEqual(
+    reordData.session.items.map((it: { pwaId: string }) => it.pwaId),
+    ['reord_1', 'reord_3', 'reord_2']
+  );
+  // Active item identity ('reord_2') preserved -> currentIndex shifts to 2!
+  assert.equal(reordData.session.currentIndex, 2);
+  assert.equal(reordData.session.viewMode, 'navigating');
+  assert.equal(reordData.session.profileDirectory, 'Profile 8');
+
+  // Also test independent category vs group updates on PATCH /api/pwas/:id
+  const catOnlyRes = await fetch(`${baseUrl}/api/pwas/reord_2`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category: 'Nova Categoria' }),
+  });
+  assert.equal(catOnlyRes.status, 200);
+  const catOnlyData = await catOnlyRes.json();
+  assert.equal(catOnlyData.item.category, 'Nova Categoria');
+  assert.equal(catOnlyData.item.group, 'Grp B');
+
+  const grpOnlyRes = await fetch(`${baseUrl}/api/pwas/reord_2`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ group: 'Novo Grupo' }),
+  });
+  assert.equal(grpOnlyRes.status, 200);
+  const grpOnlyData = await grpOnlyRes.json();
+  assert.equal(grpOnlyData.item.group, 'Novo Grupo');
+  assert.equal(grpOnlyData.item.category, 'Nova Categoria');
+
+  // Test forceFailure=true marks session item failed even if previously accessed
+  await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/record-navigation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pwaId: 'reord_2', ok: true, navToken: 'ok_r2' }),
+  });
+  const forcedFailRes = await fetch(`${baseUrl}/api/work-sessions/${encodeURIComponent(sessionId)}/record-navigation`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pwaId: 'reord_2',
+      ok: false,
+      forceFailure: true,
+      errorMessage: 'Marcado manualmente no HUD',
+    }),
+  });
+  assert.equal(forcedFailRes.status, 200);
+  const forcedFailData = await forcedFailRes.json();
+  assert.equal(forcedFailData.matchedItem.status, 'failed');
+  assert.equal(forcedFailData.markedAccessed, false);
+
+  await new Promise((r) => setTimeout(r, 80));
+  sseCtrl.abort();
+  await sseTask;
+  assert.ok(sseBuf.join('').includes('work_session_updated'));
+});
+

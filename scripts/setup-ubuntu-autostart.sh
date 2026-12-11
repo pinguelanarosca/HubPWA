@@ -63,7 +63,7 @@ cat <<EOF > "$APPS_DIR/chrome-pwa-hub.desktop"
 Type=Application
 Name=Chrome PWA Hub
 Comment=Gerenciador Desktop de PWAs do Google Chrome
-Exec=bash -c "cd '$PROJECT_DIR' && (npx tsx server.ts || npm run dev) & sleep 2 && google-chrome --app=http://localhost:3030"
+Exec=bash -c "cd '$PROJECT_DIR' && (npx tsx server.ts || npm run dev) & sleep 2 && google-chrome --load-extension='$PROJECT_DIR/extension' --app=http://localhost:3030"
 Icon=google-chrome
 Terminal=false
 Categories=Utility;Development;

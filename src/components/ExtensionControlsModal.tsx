@@ -426,7 +426,7 @@ export const ExtensionControlsModal: React.FC<ExtensionControlsModalProps> = ({
               </button>
 
               {openSection === 'extension' && (
-                <div className="px-4 pb-3.5 pt-1 bg-[#0e1015]">
+                <div className="px-4 pb-3.5 pt-1 space-y-2 bg-[#0e1015]">
                   <div className="p-2.5 rounded-lg bg-[#161922] border border-white/[0.08] flex items-center justify-between gap-2">
                     <div className="text-[11px] text-neutral-300 font-mono truncate">{extensionPath}</div>
                     <button
@@ -442,6 +442,10 @@ export const ExtensionControlsModal: React.FC<ExtensionControlsModalProps> = ({
                       <span>{copiedPath ? 'Copiado!' : 'Copiar Caminho'}</span>
                     </button>
                   </div>
+                  <p className="text-[11px] text-neutral-400 leading-relaxed">
+                    Dica Ubuntu: se o Chrome já estiver aberto sem <code className="font-mono text-neutral-200">--load-extension</code>, carregue esta pasta uma vez em{' '}
+                    <code className="font-mono text-neutral-200">chrome://extensions</code> (Modo do desenvolvedor) no perfil utilizado.
+                  </p>
                 </div>
               )}
             </section>
