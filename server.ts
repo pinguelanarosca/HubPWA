@@ -9,17 +9,14 @@ import { copyUpdateDirectory, findExtractedRepoDirectory } from './src/utils/git
 import os from 'os';
 import crypto from 'crypto';
 import { promisify } from 'util';
-import { spawn, exec, execFile, execSync } from 'child_process';
+import { spawn, execFile, execSync } from 'child_process';
 import { parseDesktopFile, type ParsedDesktopApp, convertParsedToPWAs } from './src/utils/desktopParser.ts';
 import { deduplicateDesktopApps, type DeduplicationResult, normalizeAppUrl } from './src/utils/desktopDeduplicator.ts';
 import {
-  appendCacheBuster,
-  batchClearFlags,
-  batchSetDailyFlag,
   extractChromeProfileDirectory,
   extractHtmlIconCandidates,
-  getCleanDomain,
   getTodayString,
+  isAccessedToday,
   isAndroidOrRedroidApp,
   isChromeShortcutLocalCandidate,
   isPreservableIconUrl,
@@ -30,8 +27,6 @@ import {
 } from './src/utils/pwaLogic.ts';
 import type {
   AccessHistoryEntry,
-  DailyFlagKey,
-  DailyFlagState,
   ExtensionConfig,
   PWAItem,
   PWATemperature,
@@ -40,6 +35,7 @@ import type {
 import {
   chromeWebkitTimeToLocalIso,
   collapseRapidChromeVisits,
+  formatDateToLocalLogIso,
   matchesVisitUrlForPWA,
   mergeAccessHistoryRecords,
   resolveHistoryProfileDirectory,
@@ -158,8 +154,7 @@ function loadServerDb(): ServerDb {
           pwas: cleanPwas,
           folders: Array.isArray(data.folders) ? data.folders : [],
           groups: Array.isArray(data.groups) ? data.groups : [],
-          groupColors:
-            data.groupColors && typeof data.groupColors === 'object' ? data.groupColors : {},
+          groupColors: data.groupColors && typeof data.groupColors === 'object' ? data.groupColors : {},
           deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
           workSessions:
             data.workSessions && typeof data.workSessions === 'object' ? data.workSessions : {},
@@ -189,8 +184,6 @@ function getDb(): ServerDb {
     inMemoryDb = loadServerDb();
   }
   if (!inMemoryDb.workSessions) inMemoryDb.workSessions = {};
-  if (!inMemoryDb.groups) inMemoryDb.groups = [];
-  if (!inMemoryDb.groupColors) inMemoryDb.groupColors = {};
   if (!inMemoryDb.extensionConfig) inMemoryDb.extensionConfig = createDefaultExtensionConfig();
   return inMemoryDb;
 }
@@ -1009,30 +1002,45 @@ app.get('/api/icon/resolve', async (req, res) => {
   }
 });
 
-// Helper to compute perceptual/content hash for local icon file
+// Cached icon hashes + desktop scan results so GET /api/pwas & work-sessions respond in <5ms
+const iconHashCache = new Map<string, string | null>();
+let desktopScanCache: { result: DeduplicationResult; converted: PWAItem[]; expiresAt: number } | null = null;
+
+function invalidateDesktopScanCache() {
+  desktopScanCache = null;
+}
+
+// Helper to compute perceptual/content hash for local icon file (cached)
 function getIconHash(iconNameOrPath: string): string | null {
   if (!iconNameOrPath) return null;
-  const iconPath = findLocalIcon(iconNameOrPath);
-  if (!iconPath || !fs.existsSync(iconPath)) return null;
+  if (iconHashCache.has(iconNameOrPath)) {
+    return iconHashCache.get(iconNameOrPath)!;
+  }
+  const iconPath = findLocalIconCached(iconNameOrPath);
+  if (!iconPath || !fs.existsSync(iconPath)) {
+    iconHashCache.set(iconNameOrPath, null);
+    return null;
+  }
 
   try {
     const buffer = fs.readFileSync(iconPath);
-    // 1. Content hash (sha256 prefix)
     const contentHash = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 16);
-    // 2. Perceptual block distribution: sample 16 points across buffer to detect visually similar icons
     let sampleSum = 0;
     const step = Math.max(1, Math.floor(buffer.length / 16));
     for (let i = 0; i < buffer.length; i += step) {
       sampleSum = (sampleSum * 31 + buffer[i]) >>> 0;
     }
-    return `${contentHash}_${sampleSum.toString(16)}`;
+    const val = `${contentHash}_${sampleSum.toString(16)}`;
+    iconHashCache.set(iconNameOrPath, val);
+    return val;
   } catch {
+    iconHashCache.set(iconNameOrPath, null);
     return null;
   }
 }
 
-// Helper to scan local .desktop files from Ubuntu with smart deduplication
-function scanLocalPWAsWithStats(): DeduplicationResult {
+// Helper to scan local .desktop files from Ubuntu with smart deduplication & in-memory caching
+function scanLocalPWAsWithStats(forceRefresh = false): DeduplicationResult {
   if (process.platform !== 'linux') {
     return {
       items: [],
@@ -1043,6 +1051,11 @@ function scanLocalPWAsWithStats(): DeduplicationResult {
         possibleDuplicatesCount: 0,
       },
     };
+  }
+
+  const now = Date.now();
+  if (!forceRefresh && desktopScanCache && now < desktopScanCache.expiresAt) {
+    return desktopScanCache.result;
   }
 
   const homeDir = process.env.HOME || os.homedir();
@@ -1099,7 +1112,6 @@ function scanLocalPWAsWithStats(): DeduplicationResult {
 
       parsed.desktopPath = item.filePath;
 
-      // Extract raw Icon property from desktop file to compute icon hash
       const iconMatch = content.match(/^Icon=(.+)$/m);
       const rawIconName = iconMatch ? iconMatch[1].trim() : parsed.icon || '';
       parsed.iconHash = getIconHash(rawIconName) || undefined;
@@ -1111,6 +1123,11 @@ function scanLocalPWAsWithStats(): DeduplicationResult {
   }
 
   const result = deduplicateDesktopApps(rawApps);
+  desktopScanCache = {
+    result,
+    converted: convertParsedToPWAs(result.items),
+    expiresAt: now + 5 * 60_000,
+  };
   console.log(
     `[HubPWA] Scan concluído: ${result.stats.totalRawFound} encontrados, ${result.stats.confirmedDuplicatesMerged} duplicatas confirmadas consolidadas, ${result.stats.activeCount} ativos finais, ${result.stats.possibleDuplicatesCount} possíveis duplicatas sinalizadas.`
   );
@@ -1118,58 +1135,171 @@ function scanLocalPWAsWithStats(): DeduplicationResult {
   return result;
 }
 
+function getConvertedScannedPWAs(forceRefresh = false): { items: PWAItem[]; stats: DeduplicationResult['stats'] } {
+  const result = scanLocalPWAsWithStats(forceRefresh);
+  if (desktopScanCache && desktopScanCache.result === result) {
+    return { items: desktopScanCache.converted, stats: result.stats };
+  }
+  return { items: convertParsedToPWAs(result.items), stats: result.stats };
+}
+
+function mergeScannedWithStored(pwa: PWAItem, stored: ServerPWAState): PWAItem {
+  const workingIcon = isPreservableIconUrl(stored.icon) ? stored.icon! : pwa.icon;
+  const nativeDesktopProfile = extractChromeProfileDirectory({
+    execLine: pwa.execLine,
+    rawFileName: pwa.rawFileName,
+    desktopPath: pwa.desktopPath,
+  });
+  const mergedProfile = stored.profileDirectory !== undefined ? stored.profileDirectory : pwa.profileDirectory;
+  const mergedItem: PWAItem = {
+    ...pwa,
+    name: stored.name || pwa.name,
+    url: stored.url || pwa.url,
+    category: stored.category || pwa.category,
+    group: stored.group || stored.category || pwa.category,
+    folderId: stored.folderId !== undefined ? stored.folderId : pwa.folderId,
+    icon: workingIcon || pwa.icon,
+    profileDirectory: mergedProfile,
+    aliases: Array.isArray(stored.aliases) ? stored.aliases : pwa.aliases,
+    ...(stored.flags ? { flags: stored.flags } : {}),
+    ...(stored.clonedFromId ? { clonedFromId: stored.clonedFromId } : {}),
+    notes: stored.notes !== undefined ? stored.notes : pwa.notes,
+    rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
+    pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
+    temperature: stored.temperature !== undefined ? stored.temperature : pwa.temperature ?? null,
+    lastAccessedDate:
+      stored.lastAccessedDate !== undefined ? stored.lastAccessedDate : pwa.lastAccessedDate,
+    accessLogs: Array.isArray(stored.accessLogs) ? stored.accessLogs : pwa.accessLogs,
+    accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
+    accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
+  };
+  const storedProfile = stored.profileDirectory;
+  const profileOverridden =
+    storedProfile && nativeDesktopProfile
+      ? normalizeChromeProfileInput(storedProfile).toLowerCase() !==
+        normalizeChromeProfileInput(nativeDesktopProfile).toLowerCase()
+      : false;
+  return profileOverridden
+    ? sanitizeLauncherMetadataForProfile(mergedItem, mergedProfile).item
+    : mergedItem;
+}
+
+function buildUnifiedHubSnapshot(db: ServerDb, forceRefreshScan = false) {
+  const activeMap = new Map<string, PWAItem>();
+  const { items: pwaItems, stats } = getConvertedScannedPWAs(forceRefreshScan);
+
+  pwaItems
+    .filter((pwa) => !db.deletedIds.includes(pwa.id) && !isAndroidOrRedroidApp(pwa))
+    .forEach((pwa) => {
+      const stored = findStoredState(pwa, db);
+      activeMap.set(pwa.id, stored ? mergeScannedWithStored(pwa, stored) : pwa);
+    });
+
+  for (const [id, stored] of Object.entries(db.pwas || {})) {
+    if (db.deletedIds.includes(id) || !stored || isAndroidOrRedroidApp(stored as any)) continue;
+    if (!activeMap.has(id)) {
+      activeMap.set(id, {
+        id: stored.id || id,
+        name: stored.name || 'PWA',
+        category: stored.category || 'Geral',
+        group: stored.group || stored.category || 'Geral',
+        folderId: stored.folderId ?? null,
+        icon: stored.icon || `/api/icon?name=${encodeURIComponent(stored.name || 'PWA')}`,
+        url: stored.url || '',
+        profileDirectory: stored.profileDirectory !== undefined ? stored.profileDirectory : 'Default',
+        aliases: stored.aliases,
+        flags: stored.flags,
+        clonedFromId: stored.clonedFromId,
+        notes: stored.notes || '',
+        rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
+        pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
+        temperature: stored.temperature ?? null,
+        lastAccessedDate: stored.lastAccessedDate ?? null,
+        accessLogs: stored.accessLogs || [],
+        accessHistory: stored.accessHistory || [],
+        accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : 0,
+        createdAt: stored.createdAt || new Date().toISOString(),
+      });
+    }
+  }
+
+  const activeItems = Array.from(activeMap.values());
+  const groupsSet = new Set<string>(Array.isArray(db.groups) ? db.groups : []);
+  activeItems.forEach((p) => groupsSet.add(p.group || p.category || 'Geral'));
+  if (groupsSet.size === 0) groupsSet.add('Geral');
+  const groups = Array.from(groupsSet);
+
+  const profileSet = new Set<string>();
+  const chromeProfilesRaw = getDiscoveredChromeProfiles();
+  chromeProfilesRaw.forEach((p) => profileSet.add(p.directory));
+  activeItems.forEach((p) => {
+    if (p.profileDirectory) profileSet.add(p.profileDirectory);
+  });
+  if (profileSet.size === 0) profileSet.add('Default');
+
+  const chromeProfiles = Array.from(profileSet).map((dir) => {
+    const match = chromeProfilesRaw.find((p) => p.directory === dir);
+    return {
+      name: match?.displayName || (dir === 'Default' ? 'Default (Principal)' : dir),
+      directory: dir,
+    };
+  });
+
+  return {
+    pwas: activeItems,
+    folders: db.folders || [],
+    groups,
+    groupColors: db.groupColors || {},
+    chromeProfiles,
+    stats,
+  };
+}
+
+function ensureServerPwa(db: ServerDb, id: string): ServerPWAState | null {
+  if (!id) return null;
+  if (db.pwas[id]) return db.pwas[id];
+  const snapshot = buildUnifiedHubSnapshot(db);
+  const found = snapshot.pwas.find((p) => p.id === id);
+  if (!found) return null;
+  const created: ServerPWAState = {
+    id: found.id,
+    name: found.name,
+    url: found.url,
+    category: found.category || 'Geral',
+    group: found.group || found.category || 'Geral',
+    folderId: found.folderId ?? null,
+    icon: found.icon,
+    rawFileName: found.rawFileName,
+    appId: found.appId,
+    profileDirectory: found.profileDirectory,
+    aliases: found.aliases,
+    flags: found.flags,
+    clonedFromId: found.clonedFromId,
+    notes: found.notes || '',
+    rating: typeof found.rating === 'number' ? found.rating : 0,
+    pinned: Boolean(found.pinned),
+    temperature: found.temperature ?? null,
+    lastAccessedDate: found.lastAccessedDate ?? null,
+    accessLogs: found.accessLogs || [],
+    accessHistory: found.accessHistory || [],
+    accessCount: typeof found.accessCount === 'number' ? found.accessCount : 0,
+    createdAt: found.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  db.pwas[id] = created;
+  return created;
+}
+
 // Endpoint to automatically discover local PWAs on Ubuntu with deduplication metrics and state persistence
 app.get('/api/pwas/scan', (_req, res) => {
   try {
-    const { items: consolidatedApps, stats } = scanLocalPWAsWithStats();
-    const pwaItems = convertParsedToPWAs(consolidatedApps);
-
-    // Merge with persisted disk database so notes, ratings, accessed status, and custom edits survive restarts
     const db = getDb();
+    const { items: pwaItems, stats } = getConvertedScannedPWAs();
     const activeItems = pwaItems
       .filter((pwa) => !db.deletedIds.includes(pwa.id) && !isAndroidOrRedroidApp(pwa))
       .map((pwa) => {
         const stored = findStoredState(pwa, db);
-        if (stored) {
-          const workingIcon = isPreservableIconUrl(stored.icon)
-            ? stored.icon
-            : pwa.icon;
-          const nativeDesktopProfile = extractChromeProfileDirectory({
-            execLine: pwa.execLine,
-            rawFileName: pwa.rawFileName,
-            desktopPath: pwa.desktopPath,
-          });
-          const mergedProfile = stored.profileDirectory || pwa.profileDirectory;
-          const mergedItem = {
-            ...pwa,
-            name: stored.name || pwa.name,
-            category: stored.category || pwa.category,
-            group: stored.group || stored.category || pwa.category,
-            folderId: stored.folderId !== undefined ? stored.folderId : pwa.folderId,
-            icon: workingIcon || pwa.icon,
-            profileDirectory: mergedProfile,
-            aliases: Array.isArray(stored.aliases) ? stored.aliases : pwa.aliases,
-            ...(stored.flags ? { flags: stored.flags } : {}),
-            ...(stored.clonedFromId ? { clonedFromId: stored.clonedFromId } : {}),
-            notes: stored.notes !== undefined ? stored.notes : pwa.notes,
-            rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
-            pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
-            lastAccessedDate: stored.lastAccessedDate || pwa.lastAccessedDate,
-            accessLogs: Array.isArray(stored.accessLogs) ? stored.accessLogs : pwa.accessLogs,
-            accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
-            accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
-          };
-          const storedProfile = stored.profileDirectory;
-          const profileOverridden =
-            storedProfile && nativeDesktopProfile
-              ? normalizeChromeProfileInput(storedProfile).toLowerCase() !==
-                normalizeChromeProfileInput(nativeDesktopProfile).toLowerCase()
-              : false;
-          return profileOverridden
-            ? sanitizeLauncherMetadataForProfile(mergedItem, mergedProfile).item
-            : mergedItem;
-        }
-        return pwa;
+        return stored ? mergeScannedWithStored(pwa, stored) : pwa;
       });
 
     return res.json({
@@ -1206,151 +1336,30 @@ app.get('/api/launch-capability.js', (_req, res) => {
   return res.send(`window.__HUB_CAN_LAUNCH_NATIVE__ = ${canLaunchNative ? 'true' : 'false'};\n`);
 });
 
-function buildUnifiedHubSnapshot(db: ServerDb) {
-  const activeMap = new Map<string, any>();
-
-  // 1. First add scanned desktop PWAs from disk
-  const { items: consolidatedApps } = scanLocalPWAsWithStats();
-  const pwaItems = convertParsedToPWAs(consolidatedApps);
-  pwaItems
-    .filter((pwa) => !db.deletedIds.includes(pwa.id) && !isAndroidOrRedroidApp(pwa))
-    .forEach((pwa) => {
-      const stored = findStoredState(pwa, db);
-      if (stored) {
-        const workingIcon = isPreservableIconUrl(stored.icon) ? stored.icon : pwa.icon;
-        const mergedProfile =
-          stored.profileDirectory !== undefined ? stored.profileDirectory : pwa.profileDirectory;
-        activeMap.set(pwa.id, {
-          ...pwa,
-          name: stored.name || pwa.name,
-          category: stored.category || pwa.category,
-          group: stored.group || stored.category || pwa.category,
-          folderId: stored.folderId !== undefined ? stored.folderId : pwa.folderId,
-          icon: workingIcon || pwa.icon,
-          profileDirectory: mergedProfile,
-          aliases: Array.isArray(stored.aliases) ? stored.aliases : pwa.aliases,
-          ...(stored.flags ? { flags: stored.flags } : {}),
-          ...(stored.clonedFromId ? { clonedFromId: stored.clonedFromId } : {}),
-          notes: stored.notes !== undefined ? stored.notes : pwa.notes,
-          rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
-          pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
-          temperature: stored.temperature !== undefined ? stored.temperature : (pwa.temperature ?? null),
-          lastAccessedDate:
-            stored.lastAccessedDate !== undefined ? stored.lastAccessedDate : pwa.lastAccessedDate,
-          accessLogs: Array.isArray(stored.accessLogs) ? stored.accessLogs : pwa.accessLogs,
-          accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
-          accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
-        });
-      } else {
-        activeMap.set(pwa.id, pwa);
-      }
-    });
-
-  // 2. Add any stored PWAs from db.pwas that are not yet in activeMap and not deleted
-  for (const [id, stored] of Object.entries(db.pwas || {})) {
-    if (db.deletedIds.includes(id) || !stored || isAndroidOrRedroidApp(stored as any)) continue;
-    if (!activeMap.has(id)) {
-      activeMap.set(id, {
-        id: stored.id || id,
-        name: stored.name || 'PWA',
-        category: stored.category || 'Geral',
-        group: stored.group || stored.category || 'Geral',
-        folderId: stored.folderId ?? null,
-        icon: stored.icon || `/api/icon?name=${encodeURIComponent(stored.name || 'PWA')}`,
-        url: stored.url || '',
-        profileDirectory: stored.profileDirectory,
-        aliases: stored.aliases,
-        flags: stored.flags,
-        clonedFromId: stored.clonedFromId,
-        notes: stored.notes || '',
-        rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
-        pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
-        temperature: stored.temperature ?? null,
-        lastAccessedDate: stored.lastAccessedDate || null,
-        accessLogs: stored.accessLogs || [],
-        accessHistory: stored.accessHistory || [],
-        accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : 0,
-      });
-    }
-  }
-
-  const activeItems = Array.from(activeMap.values());
-  const groupsSet = new Set<string>(Array.isArray(db.groups) ? db.groups : []);
-  activeItems.forEach((p) => groupsSet.add(p.group || p.category || 'Geral'));
-  if (groupsSet.size === 0) groupsSet.add('Geral');
-  const groups = Array.from(groupsSet);
-
-  const profileSet = new Set<string>();
-  const chromeProfilesRaw = getDiscoveredChromeProfiles();
-  chromeProfilesRaw.forEach((p) => profileSet.add(p.directory));
-  activeItems.forEach((p) => {
-    if (p.profileDirectory) profileSet.add(p.profileDirectory);
-  });
-  if (profileSet.size === 0) profileSet.add('Default');
-
-  const chromeProfiles = Array.from(profileSet).map((dir) => {
-    const match = chromeProfilesRaw.find((p) => p.directory === dir);
-    return {
-      name: match?.displayName || (dir === 'Default' ? 'Default (Principal)' : dir),
-      directory: dir,
-    };
-  });
-
-  return {
-    activeItems,
-    groups,
-    groupColors: db.groupColors || {},
-    chromeProfiles,
-  };
-}
-
-function ensureServerPwa(db: ServerDb, id: string): ServerPWAState | null {
-  if (db.pwas[id]) return db.pwas[id];
-  const snapshot = buildUnifiedHubSnapshot(db);
-  const found = snapshot.activeItems.find((it) => it && it.id === id);
-  if (!found) return null;
-  db.pwas[id] = {
-    ...found,
-    updatedAt: new Date().toISOString(),
-  };
-  return db.pwas[id];
-}
-
-// GET /api/pwas - Unified endpoint for Hub frontend loading
-app.get('/api/pwas', (_req, res) => {
+// GET /api/pwas and GET /api/state - Unified endpoints for Hub frontend & Extension loading
+app.get(['/api/pwas', '/api/state'], (_req, res) => {
   try {
     const db = getDb();
-    const { activeItems, groups, groupColors, chromeProfiles } = buildUnifiedHubSnapshot(db);
-
+    const snapshot = buildUnifiedHubSnapshot(db);
     return res.json({
       success: true,
-      pwas: activeItems,
-      folders: db.folders || [],
-      groups,
-      groupColors,
-      chromeProfiles,
+      pwas: snapshot.pwas,
+      folders: snapshot.folders,
+      groups: snapshot.groups,
+      groupColors: snapshot.groupColors,
+      chromeProfiles: snapshot.chromeProfiles,
     });
   } catch (err) {
     console.error('Erro em GET /api/pwas:', err);
-    return res.status(500).json({ success: false, pwas: [], folders: [], groups: ['Geral'], groupColors: {}, chromeProfiles: [], error: (err as Error).message });
-  }
-});
-
-// GET /api/state - Extension & quick sync state endpoint
-app.get('/api/state', (_req, res) => {
-  try {
-    const db = getDb();
-    const { activeItems, groups, groupColors, chromeProfiles } = buildUnifiedHubSnapshot(db);
-    return res.json({
-      success: true,
-      pwas: activeItems,
-      folders: db.folders || [],
-      groups,
-      groupColors,
-      chromeProfiles,
+    return res.status(500).json({
+      success: false,
+      pwas: [],
+      folders: [],
+      groups: ['Geral'],
+      groupColors: {},
+      chromeProfiles: [],
+      error: (err as Error).message,
     });
-  } catch (err) {
-    return res.status(500).json({ success: false, pwas: [], folders: [], error: (err as Error).message });
   }
 });
 
@@ -1434,7 +1443,7 @@ app.post('/api/pwas/bulk-delete', (req, res) => {
   }
 });
 
-// POST /api/pwas/bulk-profile - Update or clear Chrome profile for multiple PWAs
+// POST /api/pwas/bulk-profile - Update profile for multiple PWAs
 app.post('/api/pwas/bulk-profile', (req, res) => {
   try {
     const { ids, profileDirectory } = req.body || {};
@@ -1442,26 +1451,17 @@ app.post('/api/pwas/bulk-profile', (req, res) => {
       return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
     }
     const db = getDb();
-    const targetProfile =
-      typeof profileDirectory === 'string' && profileDirectory.trim()
-        ? normalizeChromeProfileInput(profileDirectory.trim())
-        : undefined;
-    let updatedCount = 0;
+    const prof = profileDirectory ? normalizeChromeProfileInput(String(profileDirectory)) : '';
+    const nextProf = prof || undefined;
     ids.forEach((id: string) => {
-      const target = ensureServerPwa(db, id);
-      if (target) {
-        const sanitized = sanitizeLauncherMetadataForProfile(target as unknown as PWAItem, targetProfile);
-        db.pwas[id] = {
-          ...(sanitized.item as unknown as ServerPWAState),
-          profileDirectory: targetProfile,
-          updatedAt: new Date().toISOString(),
-        };
-        updatedCount++;
+      const item = ensureServerPwa(db, id);
+      if (item) {
+        db.pwas[id] = { ...item, profileDirectory: nextProf, updatedAt: new Date().toISOString() };
       }
     });
     saveServerDb(db);
-    broadcastHubEvent('pwas_bulk_profile_updated', { ids, profileDirectory: targetProfile || null });
-    return res.json({ success: true, count: updatedCount, profileDirectory: targetProfile || null });
+    broadcastHubEvent('pwas_bulk_profile_updated', { ids, profileDirectory: nextProf });
+    return res.json({ success: true, count: ids.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1476,17 +1476,15 @@ app.post(['/api/pwas/bulk-folder', '/api/pwas/batch-folder'], (req, res) => {
     }
     const db = getDb();
     const fid = folderId ? String(folderId) : null;
-    let updatedCount = 0;
     ids.forEach((id: string) => {
-      const target = ensureServerPwa(db, id);
-      if (target) {
-        db.pwas[id] = { ...target, folderId: fid, updatedAt: new Date().toISOString() };
-        updatedCount++;
+      const item = ensureServerPwa(db, id);
+      if (item) {
+        db.pwas[id] = { ...item, folderId: fid, updatedAt: new Date().toISOString() };
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_bulk_folder_updated', { ids, folderId: fid });
-    return res.json({ success: true, count: updatedCount });
+    return res.json({ success: true, count: ids.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1500,31 +1498,35 @@ app.post('/api/pwas/batch-status', (req, res) => {
       return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
     }
     const db = getDb();
-    const today = getTodayString();
-    const nowIso = new Date().toISOString();
-    let updatedCount = 0;
+    const now = new Date();
+    const today = getTodayString(now);
+    const localIso = formatDateToLocalLogIso(now);
     ids.forEach((id: string) => {
       const item = ensureServerPwa(db, id);
       if (item) {
-        const isToday = item.lastAccessedDate && item.lastAccessedDate.startsWith(today);
+        const isToday = isAccessedToday(item.lastAccessedDate, today);
         if (mode === 'accessed' || (mode === 'toggle' && !isToday)) {
-          item.lastAccessedDate = nowIso;
+          item.lastAccessedDate = localIso;
           item.accessCount = (item.accessCount || 0) + 1;
-          item.accessLogs = [nowIso, ...(item.accessLogs || [])].slice(0, 50);
+          item.accessLogs = [localIso, ...(item.accessLogs || []).filter((l) => l !== localIso)].slice(0, 60);
           item.accessHistory = [
-            { timestamp: nowIso, source: 'hub' as const, profileDirectory: item.profileDirectory },
-            ...(item.accessHistory || []),
+            {
+              timestamp: localIso,
+              source: 'hub' as const,
+              profileDirectory: item.profileDirectory,
+              visitedUrl: item.url,
+            },
+            ...(item.accessHistory || []).filter((h) => h && h.timestamp !== localIso),
           ].slice(0, 80);
         } else if (mode === 'pending' || (mode === 'toggle' && isToday)) {
           item.lastAccessedDate = null;
         }
-        item.updatedAt = nowIso;
-        updatedCount++;
+        item.updatedAt = now.toISOString();
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_status_updated', { ids, mode });
-    return res.json({ success: true, count: updatedCount });
+    return res.json({ success: true, count: ids.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1539,17 +1541,15 @@ app.post('/api/pwas/batch-rating', (req, res) => {
     }
     const db = getDb();
     const r = typeof rating === 'number' ? Math.max(0, Math.min(5, Math.round(rating))) : 0;
-    let updatedCount = 0;
     ids.forEach((id: string) => {
-      const target = ensureServerPwa(db, id);
-      if (target) {
-        db.pwas[id] = { ...target, rating: r, pinned: r > 0, updatedAt: new Date().toISOString() };
-        updatedCount++;
+      const item = ensureServerPwa(db, id);
+      if (item) {
+        db.pwas[id] = { ...item, rating: r, pinned: r > 0, updatedAt: new Date().toISOString() };
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_rating_updated', { ids, rating: r });
-    return res.json({ success: true, count: updatedCount });
+    return res.json({ success: true, count: ids.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1564,74 +1564,67 @@ app.post('/api/pwas/batch-group', (req, res) => {
     }
     const db = getDb();
     const g = group ? String(group).trim() : 'Geral';
-    let updatedCount = 0;
+    if (!Array.isArray(db.groups)) db.groups = [];
+    if (g && !db.groups.includes(g)) db.groups.push(g);
     ids.forEach((id: string) => {
-      const target = ensureServerPwa(db, id);
-      if (target) {
-        db.pwas[id] = { ...target, group: g, category: g, updatedAt: new Date().toISOString() };
-        updatedCount++;
+      const item = ensureServerPwa(db, id);
+      if (item) {
+        db.pwas[id] = { ...item, group: g, category: g, updatedAt: new Date().toISOString() };
       }
     });
-    if (g && (!Array.isArray(db.groups) || !db.groups.includes(g))) {
-      db.groups = [...(db.groups || []), g];
-    }
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_group_updated', { ids, group: g });
-    return res.json({ success: true, count: updatedCount });
+    return res.json({ success: true, count: ids.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
 });
 
-// POST /api/pwas/batch-flags - Set or clear COM / RB / BON daily flags (and optional moneyDate)
+// POST /api/pwas/batch-flags
 app.post('/api/pwas/batch-flags', (req, res) => {
   try {
-    const { ids, flag, state, clearDaily, clearMoneyDate, todayStr } = req.body || {};
+    const { ids, flag, state, clearDaily, clearMoneyDate } = req.body || {};
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
     }
     const db = getDb();
-    const targetIds = new Set(ids.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0));
-    const currentToday = typeof todayStr === 'string' && todayStr ? todayStr : getTodayString();
-
-    const materialized: PWAItem[] = [];
-    for (const id of targetIds) {
-      const item = ensureServerPwa(db, id);
-      if (item) materialized.push(item as unknown as PWAItem);
-    }
-
-    let nextItems = materialized;
-    if (clearDaily || clearMoneyDate) {
-      nextItems = batchClearFlags(nextItems, targetIds, {
-        clearDaily: Boolean(clearDaily),
-        clearMoneyDate: Boolean(clearMoneyDate),
-      });
-    } else if (flag === 'com' || flag === 'rb' || flag === 'bon') {
-      nextItems = batchSetDailyFlag(
-        nextItems,
-        targetIds,
-        flag as DailyFlagKey,
-        state as boolean | DailyFlagState | null,
-        currentToday
-      );
-    } else {
-      return res.status(400).json({ success: false, error: 'Parâmetro flag inválido' });
-    }
-
+    const today = getTodayString();
     const nowIso = new Date().toISOString();
-    for (const updated of nextItems) {
-      if (db.pwas[updated.id]) {
-        db.pwas[updated.id] = {
-          ...db.pwas[updated.id],
-          flags: updated.flags,
-          updatedAt: nowIso,
-        };
+
+    ids.forEach((id: string) => {
+      const item = ensureServerPwa(db, id);
+      if (!item) return;
+      const nextFlags: NonNullable<ServerPWAState['flags']> = { ...(item.flags || {}) };
+
+      if (clearDaily) {
+        nextFlags.comDate = null;
+        nextFlags.comState = null;
+        nextFlags.rbDate = null;
+        nextFlags.rbState = null;
+        nextFlags.bonDate = null;
+        nextFlags.bonState = null;
       }
-    }
+      if (clearMoneyDate) {
+        delete nextFlags.moneyDate;
+      }
+      if (flag === 'com' || flag === 'rb' || flag === 'bon') {
+        const dateField = flag === 'com' ? 'comDate' : flag === 'rb' ? 'rbDate' : 'bonDate';
+        const stateField = flag === 'com' ? 'comState' : flag === 'rb' ? 'rbState' : 'bonState';
+        if (state === 'check' || state === 'x' || state === true) {
+          nextFlags[dateField] = today;
+          nextFlags[stateField] = state === 'x' ? 'x' : 'check';
+        } else {
+          nextFlags[dateField] = null;
+          nextFlags[stateField] = null;
+        }
+      }
+
+      db.pwas[id] = { ...item, flags: nextFlags, updatedAt: nowIso };
+    });
 
     saveServerDb(db);
-    broadcastHubEvent('pwas_batch_flags_updated', { ids: Array.from(targetIds) });
-    return res.json({ success: true, count: nextItems.length });
+    broadcastHubEvent('state_updated', { source: 'batch_flags', ids });
+    return res.json({ success: true, count: ids.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1645,10 +1638,9 @@ app.post('/api/pwas/batch-update', (req, res) => {
       return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
     }
     const db = getDb();
-    let updatedCount = 0;
     ids.forEach((id: string) => {
       const item = ensureServerPwa(db, id);
-      if (item) {
+      if (item && patch && typeof patch === 'object') {
         if (patch.group) {
           item.group = String(patch.group).trim();
           item.category = item.group;
@@ -1657,28 +1649,26 @@ app.post('/api/pwas/batch-update', (req, res) => {
           item.folderId = patch.folderId ? String(patch.folderId) : null;
         }
         if (patch.profileDirectory !== undefined) {
-          const normalized =
-            typeof patch.profileDirectory === 'string' && patch.profileDirectory.trim()
-              ? normalizeChromeProfileInput(patch.profileDirectory.trim())
-              : undefined;
-          const sanitized = sanitizeLauncherMetadataForProfile(item as unknown as PWAItem, normalized);
-          Object.assign(item, sanitized.item);
-          item.profileDirectory = normalized;
+          item.profileDirectory = patch.profileDirectory ? String(patch.profileDirectory) : undefined;
         }
         if (typeof patch.rating === 'number') {
           item.rating = Math.max(0, Math.min(5, Math.round(patch.rating)));
           item.pinned = item.rating > 0;
         }
+        if (patch.temperature === 'hot' || patch.temperature === 'warm' || patch.temperature === 'cold') {
+          item.temperature = patch.temperature;
+        } else if (patch.temperature === null) {
+          item.temperature = null;
+        }
         if (typeof patch.notes === 'string') {
           item.notes = patch.notesMode === 'append' ? `${item.notes || ''}\n${patch.notes}`.trim() : patch.notes;
         }
         item.updatedAt = new Date().toISOString();
-        updatedCount++;
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_updated', { ids });
-    return res.json({ success: true, count: updatedCount });
+    return res.json({ success: true, count: ids.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1688,13 +1678,25 @@ app.post('/api/pwas/batch-update', (req, res) => {
 app.post('/api/pwas/mark-all-today', (_req, res) => {
   try {
     const db = getDb();
-    const nowIso = new Date().toISOString();
-    Object.values(db.pwas || {}).forEach((item) => {
+    const now = new Date();
+    const localIso = formatDateToLocalLogIso(now);
+    const snapshot = buildUnifiedHubSnapshot(db);
+    snapshot.pwas.forEach((p) => {
+      const item = ensureServerPwa(db, p.id);
       if (item && !db.deletedIds.includes(item.id)) {
-        item.lastAccessedDate = nowIso;
+        item.lastAccessedDate = localIso;
         item.accessCount = (item.accessCount || 0) + 1;
-        item.accessLogs = [nowIso, ...(item.accessLogs || [])].slice(0, 50);
-        item.updatedAt = nowIso;
+        item.accessLogs = [localIso, ...(item.accessLogs || []).filter((l) => l !== localIso)].slice(0, 60);
+        item.accessHistory = [
+          {
+            timestamp: localIso,
+            source: 'hub' as const,
+            profileDirectory: item.profileDirectory,
+            visitedUrl: item.url,
+          },
+          ...(item.accessHistory || []).filter((h) => h && h.timestamp !== localIso),
+        ].slice(0, 80);
+        item.updatedAt = now.toISOString();
       }
     });
     saveServerDb(db);
@@ -1709,10 +1711,13 @@ app.post('/api/pwas/mark-all-today', (_req, res) => {
 app.post('/api/pwas/reset-today', (_req, res) => {
   try {
     const db = getDb();
-    Object.values(db.pwas || {}).forEach((item) => {
+    const nowIso = new Date().toISOString();
+    const snapshot = buildUnifiedHubSnapshot(db);
+    snapshot.pwas.forEach((p) => {
+      const item = ensureServerPwa(db, p.id);
       if (item) {
         item.lastAccessedDate = null;
-        item.updatedAt = new Date().toISOString();
+        item.updatedAt = nowIso;
       }
     });
     saveServerDb(db);
@@ -1728,42 +1733,36 @@ app.post('/api/pwas/refresh-icons', async (req, res) => {
   serverActivity.activeIcons += 1;
   try {
     const db = getDb();
-    const requestedIds: string[] = Array.isArray(req.body?.ids)
-      ? req.body.ids.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
-      : Object.keys(db.pwas || {});
-    const token = Date.now();
-    let refreshed = 0;
+    const reqIds = Array.isArray(req.body?.ids) ? (req.body.ids as string[]) : null;
+    const snapshot = buildUnifiedHubSnapshot(db);
+    const targets = reqIds && reqIds.length > 0
+      ? snapshot.pwas.filter((p) => reqIds.includes(p.id))
+      : snapshot.pwas;
 
-    for (const id of requestedIds.slice(0, 60)) {
-      const item = ensureServerPwa(db, id);
-      if (!item || !item.url) continue;
-      const domain = getCleanDomain(item.url);
-      if (!domain) continue;
-      iconBufferCache.delete(domain);
+    const stamp = Date.now();
+    let updatedCount = 0;
+
+    for (const pwa of targets.slice(0, 60)) {
+      let domain = '';
       try {
-        const webIcon = await fetchAuthenticWebIcon(domain);
-        if (webIcon) {
-          iconBufferCache.set(domain, webIcon);
+        domain = new URL(pwa.url.startsWith('http') ? pwa.url : `https://${pwa.url}`).hostname.replace(/^www\./, '');
+      } catch {}
+      if (domain) {
+        iconBufferCache.delete(domain);
+        const item = ensureServerPwa(db, pwa.id);
+        if (item) {
+          item.icon = `/api/icon?domain=${encodeURIComponent(domain)}&name=${encodeURIComponent(pwa.name)}&v=${stamp}`;
+          item.updatedAt = new Date().toISOString();
+          updatedCount++;
         }
-      } catch {
-        // Ignore transient external network errors per domain
-      }
-      const baseIcon =
-        item.icon && isPreservableIconUrl(item.icon) && !item.icon.startsWith('data:')
-          ? item.icon
-          : `/api/icon?domain=${encodeURIComponent(domain)}&name=${encodeURIComponent(item.name || domain)}`;
-      if (!baseIcon.startsWith('data:')) {
-        item.icon = appendCacheBuster(baseIcon, token);
-        item.updatedAt = new Date().toISOString();
-        refreshed++;
       }
     }
 
-    if (refreshed > 0) {
+    if (updatedCount > 0) {
       saveServerDb(db);
-      broadcastHubEvent('state_updated', { source: 'refresh_icons', count: refreshed });
+      broadcastHubEvent('state_updated', { source: 'refresh_icons' });
     }
-    return res.json({ success: true, refreshed });
+    return res.json({ success: true, updatedCount });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   } finally {
@@ -1776,7 +1775,7 @@ app.post('/api/pwas/clone', (req, res) => {
   try {
     const { sourceId, profileDirectory, name } = req.body || {};
     const db = getDb();
-    const source = db.pwas[sourceId];
+    const source = ensureServerPwa(db, String(sourceId || ''));
     if (!source) {
       return res.status(404).json({ success: false, error: 'PWA de origem não encontrada' });
     }
@@ -1861,25 +1860,260 @@ app.post('/api/pwas/clear', (_req, res) => {
 });
 
 // POST /api/pwas/:id/launch - Launch single PWA
-app.post('/api/pwas/:id/launch', (req, res) => {
+app.post('/api/pwas/:id/launch', async (req, res) => {
   try {
     const id = String(req.params.id || '').trim();
     const db = getDb();
-    const item = db.pwas[id];
+    const item = ensureServerPwa(db, id);
     if (!item) {
       return res.status(404).json({ success: false, error: 'PWA não encontrada' });
     }
-    const nowIso = new Date().toISOString();
-    item.lastAccessedDate = nowIso;
+    const now = new Date();
+    const localIso = formatDateToLocalLogIso(now);
+    item.lastAccessedDate = localIso;
     item.accessCount = (item.accessCount || 0) + 1;
-    item.accessLogs = [nowIso, ...(item.accessLogs || [])].slice(0, 50);
+    item.accessLogs = [localIso, ...(item.accessLogs || []).filter((l) => l !== localIso)].slice(0, 60);
     item.accessHistory = [
-      { timestamp: nowIso, source: 'hub' as const, profileDirectory: item.profileDirectory, visitedUrl: item.url },
-      ...(item.accessHistory || []),
-    ].slice(0, 50);
-    saveServerDb(db);
+      {
+        timestamp: localIso,
+        source: 'hub' as const,
+        profileDirectory: item.profileDirectory,
+        visitedUrl: item.url,
+      },
+      ...(item.accessHistory || []).filter((h) => h && h.timestamp !== localIso),
+    ].slice(0, 80);
+    item.updatedAt = now.toISOString();
+
+    let launchedNative = false;
+    if (process.platform === 'linux' && getLinuxLaunchCapability().canLaunchNative) {
+      const desktopEnv = buildDesktopEnv();
+      const { hasGtkLaunch, hasGio, installedChromePaths, hasChrome } = getLinuxLaunchCapability();
+      const cmds = buildLinuxLaunchCandidates({
+        rawFileName: item.rawFileName,
+        appId: item.appId,
+        profileDirectory: item.profileDirectory,
+        url: normalizeLaunchUrl(item.url || '') || item.url,
+        windowTitle: item.name,
+        chromeBinaries: installedChromePaths.slice(0, 2),
+        hasGtkLaunch,
+        hasGio,
+        hasChrome,
+        width: PWA_WINDOW_WIDTH,
+        height: PWA_WINDOW_HEIGHT,
+      });
+      if (cmds.length > 0) {
+        launchedNative = await spawnLaunchCandidatesDirect(cmds.slice(0, 3), desktopEnv);
+      }
+    }
+
+    scheduleServerDbSave(db);
     broadcastHubEvent('pwa_launched', { id, pwa: item });
-    return res.json({ success: true, launched: true, pwa: item });
+    return res.json({ success: true, launched: true, launchedNative, fallbackUrl: item.url, pwa: item });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/:id/sync-history - Sync Chrome profile history for a single PWA
+app.post('/api/pwas/:id/sync-history', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const profileOverride = req.body?.profileOverride ? String(req.body.profileOverride) : '';
+    const db = getDb();
+    const item = ensureServerPwa(db, id);
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'PWA não encontrada' });
+    }
+    const profileDirectory = resolveHistoryProfileDirectory({
+      profileDirectory: profileOverride || item.profileDirectory,
+    });
+    const historyFile = resolveChromeHistoryFile(profileDirectory);
+    let chromeVisits: AccessHistoryEntry[] = [];
+    if (historyFile && item.url) {
+      const rows = await queryChromeProfileHistoryRows(historyFile);
+      chromeVisits = buildChromeVisitsForPWA(rows, item.url, profileDirectory);
+    }
+    const merged = mergeAccessHistoryRecords(
+      {
+        lastAccessedDate: item.lastAccessedDate || null,
+        accessLogs: item.accessLogs,
+        accessHistory: item.accessHistory,
+        profileDirectory,
+      },
+      chromeVisits
+    );
+    if (chromeVisits.length > 0) {
+      item.lastAccessedDate = merged.lastAccessedDate;
+      item.accessLogs = merged.accessLogs;
+      item.accessHistory = merged.accessHistory;
+      item.accessCount = Math.max(item.accessCount || 0, merged.accessHistory.length);
+      item.updatedAt = new Date().toISOString();
+      saveServerDb(db);
+      broadcastHubEvent('pwa_updated', { id, item });
+    }
+    return res.json({
+      success: true,
+      historyFound: Boolean(historyFile),
+      chromeVisitsCount: chromeVisits.length,
+      profileDirectory,
+      lastAccessedDate: merged.lastAccessedDate,
+      accessHistory: merged.accessHistory,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// Groups management endpoints
+app.post('/api/groups', (req, res) => {
+  try {
+    const { name, colorKey } = req.body || {};
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    if (!cleanName) return res.status(400).json({ success: false, error: 'Nome obrigatório' });
+    const db = getDb();
+    if (!Array.isArray(db.groups)) db.groups = [];
+    if (!db.groups.includes(cleanName)) db.groups.push(cleanName);
+    if (typeof colorKey === 'string' && colorKey.trim()) {
+      if (!db.groupColors) db.groupColors = {};
+      db.groupColors[cleanName] = colorKey.trim();
+    }
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'groups' });
+    return res.json({ success: true, groups: db.groups, groupColors: db.groupColors });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/groups/rename', (req, res) => {
+  try {
+    const { oldName, newName, colorKey } = req.body || {};
+    const cleanOld = typeof oldName === 'string' ? oldName.trim() : '';
+    const cleanNew = typeof newName === 'string' ? newName.trim() : '';
+    if (!cleanOld || !cleanNew) return res.status(400).json({ success: false, error: 'Nomes obrigatórios' });
+    const db = getDb();
+    if (!Array.isArray(db.groups)) db.groups = [];
+    db.groups = Array.from(new Set(db.groups.map((g) => (g === cleanOld ? cleanNew : g))));
+    if (!db.groups.includes(cleanNew)) db.groups.push(cleanNew);
+    if (!db.groupColors) db.groupColors = {};
+    if (db.groupColors[cleanOld] && !db.groupColors[cleanNew]) {
+      db.groupColors[cleanNew] = db.groupColors[cleanOld];
+    }
+    if (cleanOld !== cleanNew) delete db.groupColors[cleanOld];
+    if (typeof colorKey === 'string' && colorKey.trim()) {
+      db.groupColors[cleanNew] = colorKey.trim();
+    }
+    for (const item of Object.values(db.pwas || {})) {
+      if (item && (item.group === cleanOld || item.category === cleanOld)) {
+        item.group = cleanNew;
+        item.category = cleanNew;
+        item.updatedAt = new Date().toISOString();
+      }
+    }
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'groups_rename' });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/groups/color', (req, res) => {
+  try {
+    const { groupName, colorKey } = req.body || {};
+    const cleanGroup = typeof groupName === 'string' ? groupName.trim() : '';
+    if (!cleanGroup || !colorKey) return res.status(400).json({ success: false, error: 'Dados obrigatórios' });
+    const db = getDb();
+    if (!db.groupColors) db.groupColors = {};
+    db.groupColors[cleanGroup] = String(colorKey).trim();
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'groups_color' });
+    return res.json({ success: true, groupColors: db.groupColors });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.delete('/api/groups/:name', (req, res) => {
+  try {
+    const name = decodeURIComponent(String(req.params.name || '')).trim();
+    const db = getDb();
+    db.groups = (db.groups || []).filter((g) => g !== name);
+    if (db.groupColors) delete db.groupColors[name];
+    for (const item of Object.values(db.pwas || {})) {
+      if (item && (item.group === name || item.category === name)) {
+        item.group = 'Geral';
+        item.category = 'Geral';
+        item.updatedAt = new Date().toISOString();
+      }
+    }
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'groups_delete' });
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// Desktop rescan & .desktop upload endpoints
+app.post('/api/desktop/rescan', (_req, res) => {
+  try {
+    invalidateDesktopScanCache();
+    chromeProfilesCache = null;
+    const { stats } = getConvertedScannedPWAs(true);
+    broadcastHubEvent('state_updated', { source: 'desktop_rescan' });
+    return res.json({ success: true, stats });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/desktop/upload', express.raw({ type: 'multipart/form-data', limit: '15mb' }), (req, res) => {
+  try {
+    const db = getDb();
+    const parsedEntries: ParsedDesktopApp[] = [];
+
+    if (Buffer.isBuffer(req.body)) {
+      const ct = String(req.headers['content-type'] || '');
+      const boundaryMatch = ct.match(/boundary=([^\s;]+)/i);
+      if (boundaryMatch) {
+        const boundary = `--${boundaryMatch[1].replace(/^"|"$/g, '')}`;
+        const rawText = req.body.toString('utf8');
+        const parts = rawText.split(boundary);
+        for (const part of parts) {
+          const splitIdx = part.indexOf('\r\n\r\n');
+          if (splitIdx === -1) continue;
+          const headers = part.slice(0, splitIdx);
+          const body = part.slice(splitIdx + 4).replace(/\r\n$/, '');
+          const fnMatch = headers.match(/filename="([^"]+)"/i);
+          const fileName = fnMatch ? fnMatch[1] : `uploaded_${Date.now()}.desktop`;
+          if (!body.trim()) continue;
+          const parsed = parseDesktopFile(body, fileName);
+          if (parsed && !isAndroidOrRedroidApp(parsed)) parsedEntries.push(parsed);
+        }
+      }
+    } else if (Array.isArray(req.body?.files)) {
+      for (const f of req.body.files) {
+        if (f?.content && f?.fileName) {
+          const parsed = parseDesktopFile(String(f.content), String(f.fileName));
+          if (parsed && !isAndroidOrRedroidApp(parsed)) parsedEntries.push(parsed);
+        }
+      }
+    }
+
+    const converted = convertParsedToPWAs(parsedEntries);
+    for (const p of converted) {
+      db.deletedIds = db.deletedIds.filter((d) => d !== p.id);
+      db.pwas[p.id] = {
+        ...(db.pwas[p.id] || {}),
+        ...p,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    invalidateDesktopScanCache();
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'desktop_upload', count: converted.length });
+    return res.json({ success: true, count: converted.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1898,196 +2132,6 @@ app.patch('/api/folders/:id', (req, res) => {
     saveServerDb(db);
     broadcastHubEvent('folders_updated', { folders: db.folders });
     return res.json({ success: true, folder, folders: db.folders });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: (err as Error).message });
-  }
-});
-
-// Group management endpoints (custom groups + translucent colors)
-app.post('/api/groups', (req, res) => {
-  try {
-    const cleanName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const colorKey = typeof req.body?.colorKey === 'string' ? req.body.colorKey.trim() : '';
-    if (!cleanName) return res.status(400).json({ success: false, error: 'Nome do grupo obrigatório' });
-    const db = getDb();
-    if (!db.groups) db.groups = [];
-    if (!db.groups.includes(cleanName)) {
-      db.groups.push(cleanName);
-    }
-    if (colorKey) {
-      if (!db.groupColors) db.groupColors = {};
-      db.groupColors[cleanName] = colorKey;
-    }
-    saveServerDb(db);
-    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
-    return res.json({ success: true, groups: db.groups, groupColors: db.groupColors });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: (err as Error).message });
-  }
-});
-
-app.post('/api/groups/rename', (req, res) => {
-  try {
-    const oldName = typeof req.body?.oldName === 'string' ? req.body.oldName.trim() : '';
-    const newName = typeof req.body?.newName === 'string' ? req.body.newName.trim() : '';
-    const colorKey = typeof req.body?.colorKey === 'string' ? req.body.colorKey.trim() : '';
-    if (!oldName || !newName) {
-      return res.status(400).json({ success: false, error: 'Nomes do grupo obrigatórios' });
-    }
-    const db = getDb();
-    if (!db.groups) db.groups = [];
-    if (!db.groupColors) db.groupColors = {};
-    db.groups = db.groups.map((g) => (g === oldName ? newName : g));
-    if (!db.groups.includes(newName)) db.groups.push(newName);
-    if (oldName !== newName && db.groupColors[oldName] && !colorKey) {
-      db.groupColors[newName] = db.groupColors[oldName];
-      delete db.groupColors[oldName];
-    } else if (colorKey) {
-      if (oldName !== newName) delete db.groupColors[oldName];
-      db.groupColors[newName] = colorKey;
-    }
-    for (const pwa of Object.values(db.pwas || {})) {
-      if (pwa && (pwa.group === oldName || pwa.category === oldName)) {
-        pwa.group = newName;
-        pwa.category = newName;
-        pwa.updatedAt = new Date().toISOString();
-      }
-    }
-    saveServerDb(db);
-    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
-    return res.json({ success: true, groups: db.groups, groupColors: db.groupColors });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: (err as Error).message });
-  }
-});
-
-app.post('/api/groups/color', (req, res) => {
-  try {
-    const groupName = typeof req.body?.groupName === 'string' ? req.body.groupName.trim() : '';
-    const colorKey = typeof req.body?.colorKey === 'string' ? req.body.colorKey.trim() : '';
-    if (!groupName || !colorKey) {
-      return res.status(400).json({ success: false, error: 'Grupo e cor obrigatórios' });
-    }
-    const db = getDb();
-    if (!db.groupColors) db.groupColors = {};
-    db.groupColors[groupName] = colorKey;
-    saveServerDb(db);
-    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
-    return res.json({ success: true, groupColors: db.groupColors });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: (err as Error).message });
-  }
-});
-
-app.delete('/api/groups/:name', (req, res) => {
-  try {
-    const groupName = String(req.params.name || '').trim();
-    if (!groupName || groupName === 'Geral') {
-      return res.status(400).json({ success: false, error: 'Grupo inválido' });
-    }
-    const db = getDb();
-    db.groups = (db.groups || []).filter((g) => g !== groupName);
-    if (db.groupColors) delete db.groupColors[groupName];
-    for (const pwa of Object.values(db.pwas || {})) {
-      if (pwa && (pwa.group === groupName || pwa.category === groupName)) {
-        pwa.group = 'Geral';
-        pwa.category = 'Geral';
-        pwa.updatedAt = new Date().toISOString();
-      }
-    }
-    saveServerDb(db);
-    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
-    return res.json({ success: true, groups: db.groups, groupColors: db.groupColors });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: (err as Error).message });
-  }
-});
-
-// POST /api/desktop/rescan - Rescan local Ubuntu .desktop PWAs
-app.post('/api/desktop/rescan', (_req, res) => {
-  try {
-    const { items: consolidatedApps, stats } = scanLocalPWAsWithStats();
-    const pwaItems = convertParsedToPWAs(consolidatedApps);
-    const db = getDb();
-    let added = 0;
-    for (const pwa of pwaItems) {
-      if (db.deletedIds.includes(pwa.id) || isAndroidOrRedroidApp(pwa)) continue;
-      if (!findStoredState(pwa, db)) {
-        db.pwas[pwa.id] = {
-          id: pwa.id,
-          name: pwa.name,
-          url: pwa.url,
-          category: pwa.category,
-          group: pwa.group || pwa.category,
-          icon: pwa.icon,
-          rawFileName: pwa.rawFileName,
-          appId: pwa.appId,
-          profileDirectory: pwa.profileDirectory,
-          notes: pwa.notes || '',
-          rating: pwa.rating ?? 0,
-          pinned: Boolean(pwa.pinned),
-          lastAccessedDate: pwa.lastAccessedDate ?? null,
-          accessLogs: pwa.accessLogs || [],
-          accessHistory: pwa.accessHistory || [],
-          accessCount: pwa.accessCount || 0,
-          createdAt: pwa.createdAt,
-          updatedAt: new Date().toISOString(),
-        };
-        added++;
-      }
-    }
-    if (added > 0) saveServerDb(db);
-    return res.json({ success: true, added, stats });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: (err as Error).message });
-  }
-});
-
-// POST /api/desktop/upload - Parse uploaded .desktop file contents as JSON { files: [{ name, content }] }
-app.post('/api/desktop/upload', (req, res) => {
-  try {
-    const files = Array.isArray(req.body?.files) ? req.body.files : [];
-    const parsedApps: ParsedDesktopApp[] = [];
-    for (const file of files) {
-      if (!file || typeof file.content !== 'string') continue;
-      const parsed = parseDesktopFile(file.content, String(file.name || 'app.desktop'));
-      if (parsed && !isAndroidOrRedroidApp(parsed)) {
-        parsedApps.push(parsed);
-      }
-    }
-    const { items: consolidated } = deduplicateDesktopApps(parsedApps);
-    const pwaItems = convertParsedToPWAs(consolidated);
-    const db = getDb();
-    let importedCount = 0;
-    for (const pwa of pwaItems) {
-      if (isAndroidOrRedroidApp(pwa)) continue;
-      db.deletedIds = db.deletedIds.filter((id) => id !== pwa.id);
-      db.pwas[pwa.id] = {
-        ...(db.pwas[pwa.id] || {}),
-        id: pwa.id,
-        name: pwa.name,
-        url: pwa.url,
-        category: pwa.category,
-        group: pwa.group || pwa.category,
-        icon: pwa.icon,
-        rawFileName: pwa.rawFileName,
-        appId: pwa.appId,
-        profileDirectory: pwa.profileDirectory,
-        notes: pwa.notes || '',
-        rating: pwa.rating ?? 0,
-        pinned: Boolean(pwa.pinned),
-        lastAccessedDate: pwa.lastAccessedDate ?? null,
-        accessLogs: pwa.accessLogs || [],
-        accessHistory: pwa.accessHistory || [],
-        accessCount: pwa.accessCount || 0,
-        createdAt: pwa.createdAt,
-        updatedAt: new Date().toISOString(),
-      };
-      importedCount++;
-    }
-    saveServerDb(db);
-    broadcastHubEvent('state_updated', { source: 'desktop_upload' });
-    return res.json({ success: true, importedCount });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -2329,7 +2373,7 @@ app.post('/api/pwas/delete', (req, res) => {
   }
 });
 
-// PATCH /api/pwas/:id - Single PWA update (used by Work Page, Floating Menu, and Extension)
+// PATCH /api/pwas/:id - Single PWA update (used by Hub, Work Page, Floating Menu, and Extension)
 app.patch('/api/pwas/:id', (req, res) => {
   try {
     const id = String(req.params.id || '').trim();
@@ -2371,11 +2415,7 @@ app.patch('/api/pwas/:id', (req, res) => {
       next.pinned = clamped > 0;
     } else if (typeof patch.pinned === 'boolean') {
       next.pinned = patch.pinned;
-      if (patch.pinned && (!next.rating || next.rating === 0)) {
-        next.rating = 5;
-      } else if (!patch.pinned) {
-        next.rating = 0;
-      }
+      next.rating = patch.pinned ? Math.max(1, next.rating || 5) : 0;
     }
     if (patch.temperature === 'hot' || patch.temperature === 'warm' || patch.temperature === 'cold') {
       next.temperature = patch.temperature;
@@ -2383,7 +2423,11 @@ app.patch('/api/pwas/:id', (req, res) => {
       next.temperature = null;
     }
     if (patch.flags && typeof patch.flags === 'object') {
-      next.flags = { ...(next.flags || {}), ...patch.flags };
+      const mergedFlags: NonNullable<ServerPWAState['flags']> = { ...(next.flags || {}), ...patch.flags };
+      if (patch.flags.moneyDate === undefined || patch.flags.moneyDate === null || patch.flags.moneyDate === '') {
+        if ('moneyDate' in patch.flags) delete mergedFlags.moneyDate;
+      }
+      next.flags = mergedFlags;
     }
     if (patch.profileDirectory !== undefined) {
       const normalizedProf = patch.profileDirectory
@@ -2391,73 +2435,45 @@ app.patch('/api/pwas/:id', (req, res) => {
         : '';
       next.profileDirectory = normalizedProf || undefined;
     }
+
+    const baseAsItem: PWAItem = {
+      id: next.id,
+      name: next.name || 'PWA',
+      url: next.url || '',
+      category: next.category || 'Geral',
+      notes: next.notes || '',
+      lastAccessedDate: next.lastAccessedDate || null,
+      accessLogs: next.accessLogs,
+      accessHistory: next.accessHistory,
+      accessCount: next.accessCount || 0,
+      profileDirectory: next.profileDirectory,
+      createdAt: next.createdAt || new Date().toISOString(),
+    };
+
     if (patch.toggleAccessedToday === true) {
-      const toggled = toggleAccessedToday(
-        {
-          id: next.id,
-          name: next.name || 'PWA',
-          url: next.url || '',
-          category: next.category || 'Geral',
-          notes: next.notes || '',
-          lastAccessedDate: next.lastAccessedDate || null,
-          accessLogs: next.accessLogs,
-          accessHistory: next.accessHistory,
-          accessCount: next.accessCount || 0,
-          profileDirectory: next.profileDirectory,
-          createdAt: next.createdAt || new Date().toISOString(),
-        },
-        getTodayString()
-      );
+      const toggled = toggleAccessedToday(baseAsItem, getTodayString());
       next.lastAccessedDate = toggled.lastAccessedDate;
       next.accessLogs = toggled.accessLogs;
       next.accessHistory = toggled.accessHistory;
       next.accessCount = toggled.accessCount;
     } else if (patch.markAccessedToday === true) {
-      const marked = markAsAccessed(
-        {
-          id: next.id,
-          name: next.name || 'PWA',
-          url: next.url || '',
-          category: next.category || 'Geral',
-          notes: next.notes || '',
-          lastAccessedDate: next.lastAccessedDate || null,
-          accessLogs: next.accessLogs,
-          accessHistory: next.accessHistory,
-          accessCount: next.accessCount || 0,
-          profileDirectory: next.profileDirectory,
-          createdAt: next.createdAt || new Date().toISOString(),
-        },
-        new Date(),
-        getTodayString()
-      );
+      const marked = markAsAccessed(baseAsItem, new Date(), getTodayString());
       next.lastAccessedDate = marked.lastAccessedDate;
       next.accessLogs = marked.accessLogs;
       next.accessHistory = marked.accessHistory;
       next.accessCount = marked.accessCount;
-    } else if (patch.markAccessedToday === false || patch.lastAccessedDate === null) {
+    } else if (patch.markAccessedToday === false) {
       next.lastAccessedDate = null;
-    } else if (typeof patch.lastAccessedDate === 'string' && patch.lastAccessedDate.trim()) {
-      const marked = markAsAccessed(
-        {
-          id: next.id,
-          name: next.name || 'PWA',
-          url: next.url || '',
-          category: next.category || 'Geral',
-          notes: next.notes || '',
-          lastAccessedDate: next.lastAccessedDate || null,
-          accessLogs: next.accessLogs,
-          accessHistory: next.accessHistory,
-          accessCount: next.accessCount || 0,
-          profileDirectory: next.profileDirectory,
-          createdAt: next.createdAt || new Date().toISOString(),
-        },
-        new Date(patch.lastAccessedDate),
-        getTodayString()
-      );
-      next.lastAccessedDate = marked.lastAccessedDate;
-      next.accessLogs = marked.accessLogs;
-      next.accessHistory = marked.accessHistory;
-      next.accessCount = marked.accessCount;
+    } else if (patch.lastAccessedDate !== undefined) {
+      if (patch.lastAccessedDate === null || patch.lastAccessedDate === '') {
+        next.lastAccessedDate = null;
+      } else {
+        const marked = markAsAccessed(baseAsItem, new Date(), getTodayString());
+        next.lastAccessedDate = marked.lastAccessedDate;
+        next.accessLogs = marked.accessLogs;
+        next.accessHistory = marked.accessHistory;
+        next.accessCount = marked.accessCount;
+      }
     }
 
     next.updatedAt = new Date().toISOString();
@@ -2790,7 +2806,8 @@ function getQuickX11PreIds(timeoutMs: number = 35): Promise<string | null> {
 
 function spawnLaunchCandidatesDirect(
   candidates: string[],
-  desktopEnv: NodeJS.ProcessEnv
+  desktopEnv: NodeJS.ProcessEnv,
+  graceMs = 50
 ): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
@@ -2800,7 +2817,7 @@ function spawnLaunchCandidatesDirect(
       resolve(ok);
     };
 
-    const overallTimer = setTimeout(() => finish(false), 2500);
+    const overallTimer = setTimeout(() => finish(false), 1200);
 
     const tryCandidate = (index: number) => {
       if (settled) return;
@@ -2852,7 +2869,7 @@ function spawnLaunchCandidatesDirect(
           spawnGraceTimer = setTimeout(() => {
             clearTimeout(overallTimer);
             finish(true);
-          }, 120);
+          }, graceMs);
         });
 
         child.on('error', (err) => {
@@ -3158,9 +3175,16 @@ app.post('/api/autostart/disable', (_req, res) => {
   }
 });
 
-function getDiscoveredChromeProfiles(): { directory: string; displayName?: string }[] {
+let chromeProfilesCache: { profiles: { directory: string; displayName?: string }[]; expiresAt: number } | null = null;
+
+function getDiscoveredChromeProfiles(forceRefresh = false): { directory: string; displayName?: string }[] {
   const discovered = new Map<string, { directory: string; displayName?: string }>();
   if (process.platform !== 'linux') return [];
+
+  const now = Date.now();
+  if (!forceRefresh && chromeProfilesCache && now < chromeProfilesCache.expiresAt) {
+    return chromeProfilesCache.profiles;
+  }
 
   const homeDir = process.env.HOME || os.homedir();
   const configRoots = [
@@ -3225,7 +3249,7 @@ function getDiscoveredChromeProfiles(): { directory: string; displayName?: strin
     }
   }
 
-  return Array.from(discovered.values()).sort((a, b) => {
+  const sorted = Array.from(discovered.values()).sort((a, b) => {
     const aDef = a.directory.toLowerCase() === 'default';
     const bDef = b.directory.toLowerCase() === 'default';
     if (aDef !== bDef) return aDef ? -1 : 1;
@@ -3238,6 +3262,8 @@ function getDiscoveredChromeProfiles(): { directory: string; displayName?: strin
 
     return a.directory.localeCompare(b.directory, 'pt-BR', { sensitivity: 'base' });
   });
+  chromeProfilesCache = { profiles: sorted, expiresAt: Date.now() + 30_000 };
+  return sorted;
 }
 
 /**
@@ -3816,7 +3842,6 @@ app.post('/api/work-sessions', async (req, res) => {
       });
     }
 
-    // Ensure selected items exist in server db so Floating Menu / Work Page can edit every property
     for (const it of selectedItems) {
       if (it?.id && !db.pwas[it.id]) {
         db.pwas[it.id] = {
@@ -3867,10 +3892,10 @@ app.post('/api/work-sessions', async (req, res) => {
           workPageUrl,
           profileDirectory: session.profileDirectory,
           extensionDir: hasExt ? EXTENSION_DIR : undefined,
-          chromeBinaries: installedChromePaths.slice(0, 2),
+          chromeBinaries: installedChromePaths.slice(0, 1),
         });
         if (cmds.length > 0) {
-          launchedNative = await spawnLaunchCandidatesDirect(cmds.slice(0, 4), buildDesktopEnv());
+          launchedNative = await spawnLaunchCandidatesDirect(cmds.slice(0, 2), buildDesktopEnv(), 40);
         }
       }
     }
@@ -3916,8 +3941,21 @@ app.post('/api/work-sessions/:id/navigate', (req, res) => {
   const action = req.body?.action as 'start' | 'next' | 'prev' | 'jump' | 'list';
   const index = typeof req.body?.index === 'number' ? req.body.index : undefined;
   const nav = navigateWorkSession(existing, action || 'start', index);
+
+  if (nav.targetItem) {
+    const live = db.pwas[nav.targetItem.pwaId];
+    if (live) {
+      nav.targetItem = {
+        ...nav.targetItem,
+        name: live.name || nav.targetItem.name,
+        url: live.url || nav.targetItem.url,
+        icon: live.icon || nav.targetItem.icon,
+      };
+    }
+  }
+
   db.workSessions![id] = nav.session;
-  saveServerDb(db);
+  scheduleServerDbSave(db);
   broadcastHubEvent('work_session_updated', { session: nav.session });
   return res.json({
     success: true,
@@ -3950,7 +3988,7 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
   let updatedPwa: ServerPWAState | null = null;
   if (recorded.shouldMarkAccessed && recorded.matchedItem) {
     const targetPwaId = recorded.matchedItem.pwaId;
-    const stored = db.pwas[targetPwaId];
+    const stored = ensureServerPwa(db, targetPwaId);
     const today = getTodayString(now);
     const baseItem: PWAItem = {
       id: targetPwaId,
@@ -3968,6 +4006,9 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
     };
 
     const marked = markAsAccessed(baseItem, now, today);
+    if (marked.lastAccessedDate) {
+      recorded.matchedItem.lastVisitedAt = marked.lastAccessedDate;
+    }
     if (marked.accessHistory && marked.accessHistory[0]) {
       marked.accessHistory[0] = {
         ...marked.accessHistory[0],
@@ -3981,6 +4022,14 @@ app.post('/api/work-sessions/:id/record-navigation', (req, res) => {
       id: targetPwaId,
       name: baseItem.name,
       url: baseItem.url,
+      category: stored?.category || 'Geral',
+      group: stored?.group || stored?.category || 'Geral',
+      folderId: stored?.folderId ?? null,
+      notes: stored?.notes || '',
+      rating: stored?.rating ?? 0,
+      pinned: Boolean(stored?.pinned),
+      temperature: stored?.temperature ?? null,
+      flags: stored?.flags,
       profileDirectory: stored?.profileDirectory || existing.profileDirectory,
       lastAccessedDate: marked.lastAccessedDate,
       accessLogs: marked.accessLogs,
@@ -4039,6 +4088,12 @@ async function startServer() {
     console.log(`Server running at http://0.0.0.0:${PORT}`);
     if (process.platform === 'linux') {
       ensureX11SnapshotDaemon();
+      setTimeout(() => {
+        try {
+          scanLocalPWAsWithStats();
+          getDiscoveredChromeProfiles();
+        } catch {}
+      }, 50);
     }
   });
 }

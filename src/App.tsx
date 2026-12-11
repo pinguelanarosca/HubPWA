@@ -5,13 +5,13 @@ import {
   ViewDensity,
   StatusFilter,
   StarFilter,
-  SortOption,
   FlagFilterKey,
-  DailyFlagKey,
-  DailyFlagState,
+  SortOption,
   PWAStats,
   WorkSession,
   AccessTimeWindowFilter,
+  DailyFlagKey,
+  DailyFlagState,
   ExtensionConfig,
 } from './types/pwa';
 import { TopBar, TopBarActivityStatus } from './components/TopBar';
@@ -34,28 +34,33 @@ import { GroupManagerModal } from './components/GroupManagerModal';
 import { BatchEditModal } from './components/BatchEditModal';
 import { ClonePWAProfileModal } from './components/ClonePWAProfileModal';
 import { AccessHistoryModal } from './components/AccessHistoryModal';
-import { QuickAssignFolderModal } from './components/QuickAssignFolderModal';
 import { DeleteConfirmModal, DedupePreviewGroup } from './components/DeleteConfirmModal';
+import { QuickAssignFolderModal } from './components/QuickAssignFolderModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { createDefaultExtensionConfig } from './utils/extensionConfigLogic';
 import {
+  filterAndSortPWAs,
   buildChromeProfileFilterOptions,
-  computeCardSelection,
+  getTodayString,
+  isAccessedToday,
   countPWAFlagBreakdown,
   countPWAFlags,
-  filterAndSortPWAs,
   findSameProfileDuplicateGroups,
-  getScopedSelectableItems,
-  getTodayString,
-  getVisuallyOrderedPWAIds,
-  removeSameProfileDuplicates,
   togglePWAFlag,
   updatePWAMoneyDate,
+  getVisuallyOrderedPWAIds,
+  computeCardSelection,
 } from './utils/pwaLogic';
-import { getFolderDescendantIds, getFolderStats } from './utils/folderLogic';
-import { matchesAccessTimeWindow } from './utils/historyLogic';
-import { applyMarkdownAccessUpdates, extractPWAsToMarkdown } from './utils/markdownExporter';
-import { ArrowRight, PowerOff, X } from 'lucide-react';
+import { getFolderStats } from './utils/folderLogic';
+import {
+  formatDateToLocalLogIso,
+  matchesAccessTimeWindow,
+} from './utils/historyLogic';
+import {
+  applyMarkdownAccessUpdates,
+  extractPWAsToMarkdown,
+} from './utils/markdownExporter';
+import { ArrowRight, PowerOff, AlertCircle, CheckCircle2, X } from 'lucide-react';
 
 export default function App() {
   const [pwas, setPwas] = useState<PWAItem[]>([]);
@@ -63,18 +68,21 @@ export default function App() {
   const [groups, setGroups] = useState<string[]>([]);
   const [groupColors, setGroupColors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState<boolean>(true);
+  const [extensionConfig, setExtensionConfig] = useState<ExtensionConfig>(() =>
+    createDefaultExtensionConfig()
+  );
 
   // Filters & Search
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [starFilter, setStarFilter] = useState<StarFilter>('all');
+  const [flagFilters, setFlagFilters] = useState<FlagFilterKey[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<string>('all');
   const [selectedGroup, setSelectedGroup] = useState<string>('all');
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
-  const [flagFilters, setFlagFilters] = useState<FlagFilterKey[]>([]);
+  const [viewDensity, setViewDensity] = useState<ViewDensity>('cards');
   const [sortBy, setSortBy] = useState<SortOption>('pinned');
   const [groupByGroup, setGroupByGroup] = useState<boolean>(false);
-  const [viewDensity, setViewDensity] = useState<ViewDensity>('cards');
   const [chromeProfiles, setChromeProfiles] = useState<Array<{ name: string; directory: string }>>([]);
 
   // Time Window filter
@@ -93,8 +101,7 @@ export default function App() {
   const [activeSession, setActiveSession] = useState<WorkSession | null>(null);
   const [showWorkPage, setShowWorkPage] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
-      const p = new URLSearchParams(window.location.search);
-      return Boolean(p.get('workSession'));
+      return Boolean(new URLSearchParams(window.location.search).get('workSession'));
     }
     return false;
   });
@@ -105,7 +112,7 @@ export default function App() {
     return null;
   });
 
-  // Modals & action feedback
+  // Modals
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingPwa, setEditingPwa] = useState<PWAItem | null>(null);
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
@@ -117,12 +124,28 @@ export default function App() {
   const [isBatchEditOpen, setIsBatchEditOpen] = useState(false);
   const [cloningPwa, setCloningPwa] = useState<PWAItem | null>(null);
   const [historyPwa, setHistoryPwa] = useState<PWAItem | null>(null);
-  const [quickAssignFolderId, setQuickAssignFolderId] = useState<string | null>(null);
-  const [deleteTargetIds, setDeleteTargetIds] = useState<string[]>([]);
-  const [dedupeTargetIds, setDedupeTargetIds] = useState<string[] | null>(null);
-  const [extensionConfig, setExtensionConfig] = useState<ExtensionConfig>(() => createDefaultExtensionConfig());
-  const [noticeBanner, setNoticeBanner] = useState<{ type: 'error' | 'info'; message: string } | null>(null);
-  const [isSyncingHistory, setIsSyncingHistory] = useState<boolean>(false);
+  const [quickAssignFolder, setQuickAssignFolder] = useState<PWAFolder | null>(null);
+  const [deleteConfirmState, setDeleteConfirmState] = useState<{
+    items: PWAItem[];
+    mode: 'delete' | 'dedupe';
+    dedupeGroups?: DedupePreviewGroup[];
+  } | null>(null);
+
+  // Non-blocking toast feedback
+  const [toastNotice, setToastNotice] = useState<{
+    text: string;
+    tone: 'info' | 'success' | 'error';
+  } | null>(null);
+
+  const showToast = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    setToastNotice({ text, tone });
+  }, []);
+
+  useEffect(() => {
+    if (!toastNotice) return;
+    const t = window.setTimeout(() => setToastNotice(null), 3800);
+    return () => window.clearTimeout(t);
+  }, [toastNotice]);
 
   // Activity Status indicator for TopBar
   const [activityStatus, setActivityStatus] = useState<TopBarActivityStatus>({
@@ -133,25 +156,30 @@ export default function App() {
 
   const todayStr = useMemo(() => getTodayString(), []);
 
-  // Fetch initial and synced data
+  // Fetch initial & live data (silent mode avoids layout flicker on updates)
   const loadData = useCallback(async (silent: boolean = false) => {
     try {
       if (!silent) setLoading(true);
-      const [res, cfgRes] = await Promise.all([
+      const [pwaRes, sessionRes, extRes] = await Promise.all([
         fetch('/api/pwas', { cache: 'no-store' }),
+        fetch('/api/work-session', { cache: 'no-store' }).catch(() => null),
         fetch('/api/extension/config', { cache: 'no-store' }).catch(() => null),
       ]);
-      if (res.ok) {
-        const data = await res.json();
+      if (pwaRes.ok) {
+        const data = await pwaRes.json();
         setPwas(data.pwas || []);
         setFolders(data.folders || []);
         setGroups(data.groups || []);
         setGroupColors(data.groupColors || {});
         setChromeProfiles(data.chromeProfiles || []);
       }
-      if (cfgRes && cfgRes.ok) {
-        const cfgData = await cfgRes.json();
-        if (cfgData?.config) setExtensionConfig(cfgData.config);
+      if (sessionRes && sessionRes.ok) {
+        const sData = await sessionRes.json();
+        setActiveSession(sData.session || null);
+      }
+      if (extRes && extRes.ok) {
+        const eData = await extRes.json();
+        if (eData?.config) setExtensionConfig(eData.config);
       }
     } catch (err) {
       console.error('Failed to load PWAs:', err);
@@ -160,126 +188,76 @@ export default function App() {
     }
   }, []);
 
-  const refreshActiveSession = useCallback(async () => {
-    try {
-      const sRes = await fetch('/api/work-session', { cache: 'no-store' });
-      if (sRes.ok) {
-        const sData = await sRes.json();
-        setActiveSession(sData.session || null);
-      }
-    } catch {
-      // Ignore transient poll errors
-    }
-  }, []);
+  const refreshStateSilent = useCallback(async () => {
+    await loadData(true);
+  }, [loadData]);
 
   useEffect(() => {
     void loadData(false);
-    void refreshActiveSession();
 
-    const interval = setInterval(() => {
-      void refreshActiveSession();
-    }, 3000);
-
-    let es: EventSource | null = null;
-    if (typeof EventSource !== 'undefined') {
-      es = new EventSource('/api/events');
-      const refreshAll = () => {
-        void loadData(true);
-        void refreshActiveSession();
-      };
-      const syncSessionOnly = () => {
-        void refreshActiveSession();
-        void loadData(true);
-      };
-      [
-        'pwa_updated',
-        'pwa_created',
-        'pwa_deleted',
-        'pwas_bulk_deleted',
-        'pwas_bulk_profile_updated',
-        'pwas_bulk_folder_updated',
-        'pwas_batch_status_updated',
-        'pwas_batch_rating_updated',
-        'pwas_batch_group_updated',
-        'pwas_batch_flags_updated',
-        'pwas_batch_updated',
-        'pwas_marked_all_today',
-        'pwas_reset_today',
-        'pwa_cloned',
-        'pwa_launched',
-        'folders_updated',
-        'groups_updated',
-        'extension_config_updated',
-        'state_updated',
-      ].forEach((evt) => es?.addEventListener(evt, refreshAll));
-      es.addEventListener('work_session_updated', syncSessionOnly);
-      es.addEventListener('work_session_ended', syncSessionOnly);
-    }
-
-    return () => {
-      clearInterval(interval);
-      es?.close();
+    const es = new EventSource('/api/events');
+    const handleSync = () => {
+      void loadData(true);
     };
-  }, [loadData, refreshActiveSession]);
+    const eventNames = [
+      'pwa_updated',
+      'pwa_launched',
+      'pwa_cloned',
+      'pwa_deleted',
+      'pwas_batch_status_updated',
+      'pwas_marked_all_today',
+      'pwas_reset_today',
+      'pwas_batch_updated',
+      'state_updated',
+      'folders_updated',
+      'groups_updated',
+      'work_session_updated',
+      'extension_config_updated',
+    ];
+    eventNames.forEach((ev) => es.addEventListener(ev, handleSync));
+    return () => {
+      eventNames.forEach((ev) => es.removeEventListener(ev, handleSync));
+      es.close();
+    };
+  }, [loadData]);
 
-  // Keep selectedPwaIds pruned to existing items
-  useEffect(() => {
-    const validIds = new Set(pwas.map((p) => p.id));
-    setSelectedPwaIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      prev.forEach((id) => {
-        if (validIds.has(id)) next.add(id);
-        else changed = true;
-      });
-      return changed ? next : prev;
-    });
-  }, [pwas]);
+  const openWorkSessionView = useCallback((sessionId: string) => {
+    setUrlSessionId(sessionId);
+    setShowWorkPage(true);
+    if (typeof window !== 'undefined') {
+      const nextUrl = `/?workSession=${encodeURIComponent(sessionId)}`;
+      if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+        window.history.replaceState(null, '', nextUrl);
+      }
+    }
+  }, []);
+
+  const closeWorkSessionView = useCallback(() => {
+    setShowWorkPage(false);
+    setUrlSessionId(null);
+    if (typeof window !== 'undefined' && window.location.search.includes('workSession=')) {
+      window.history.replaceState(null, '', '/');
+    }
+  }, []);
 
   // Computed stats
   const stats: PWAStats = useMemo(() => {
     const total = pwas.length;
     let accessedTodayCount = 0;
     pwas.forEach((p) => {
-      const accessedToday =
-        (p.lastAccessedDate && p.lastAccessedDate.startsWith(todayStr)) ||
-        (p.accessLogs && p.accessLogs.some((l) => l.startsWith(todayStr))) ||
-        (p.accessHistory && p.accessHistory.some((h) => h.timestamp.startsWith(todayStr)));
-      if (accessedToday) accessedTodayCount++;
+      if (isAccessedToday(p.lastAccessedDate, todayStr)) {
+        accessedTodayCount++;
+      }
     });
-    const pendingTodayCount = total - accessedTodayCount;
+    const pendingTodayCount = Math.max(0, total - accessedTodayCount);
     const completionPercentage = total > 0 ? Math.round((accessedTodayCount / total) * 100) : 0;
     return {
       total,
       accessedTodayCount,
-      pendingTodayCount: Math.max(0, pendingTodayCount),
+      pendingTodayCount,
       completionPercentage,
     };
   }, [pwas, todayStr]);
-
-  const validFolderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
-
-  const folderFilterIds = useMemo(() => {
-    if (!selectedFolderId || selectedFolderId === 'all' || selectedFolderId === 'unfiled') {
-      return null;
-    }
-    return getFolderDescendantIds(folders, selectedFolderId);
-  }, [folders, selectedFolderId]);
-
-  const { folderItemCounts, unfiledCount } = useMemo(() => {
-    const counts: Record<string, number> = {};
-    folders.forEach((f) => {
-      counts[f.id] = getFolderStats(folders, pwas, f.id, todayStr).totalCount;
-    });
-    const unfiled = pwas.filter((p) => !p.folderId || !validFolderIds.has(p.folderId)).length;
-    return {
-      folderItemCounts: counts,
-      unfiledCount: unfiled,
-    };
-  }, [pwas, folders, validFolderIds, todayStr]);
-
-  const flagCounts = useMemo(() => countPWAFlags(pwas, todayStr), [pwas, todayStr]);
-  const flagBreakdown = useMemo(() => countPWAFlagBreakdown(pwas, todayStr), [pwas, todayStr]);
 
   // Filtered PWAs using domain filter logic
   const filteredPwas = useMemo(() => {
@@ -287,12 +265,10 @@ export default function App() {
       search: searchQuery,
       group: selectedGroup,
       folderFilter: selectedFolderId || 'all',
-      folderFilterIds: folderFilterIds || undefined,
-      validFolderIds,
       statusFilter,
       starFilter,
-      profileFilter: selectedProfile,
       flagFilters,
+      profileFilter: selectedProfile,
       timeWindow: timeWindow.enabled ? timeWindow : null,
       sortBy,
       todayStr,
@@ -302,34 +278,14 @@ export default function App() {
     searchQuery,
     selectedGroup,
     selectedFolderId,
-    folderFilterIds,
-    validFolderIds,
     statusFilter,
     starFilter,
-    selectedProfile,
     flagFilters,
+    selectedProfile,
     timeWindow,
     sortBy,
     todayStr,
   ]);
-
-  const scopedSelectableItems = useMemo(() => {
-    return getScopedSelectableItems(filteredPwas, {
-      density: viewDensity,
-      folders,
-      currentFolderId: selectedFolderId,
-    });
-  }, [filteredPwas, viewDensity, folders, selectedFolderId]);
-
-  const orderedSelectableIds = useMemo(() => {
-    const source = viewDensity === 'folders' ? scopedSelectableItems : filteredPwas;
-    return getVisuallyOrderedPWAIds(source, viewDensity === 'cards' ? groupByGroup : false);
-  }, [filteredPwas, scopedSelectableItems, viewDensity, groupByGroup]);
-
-  const allScopedSelected = useMemo(() => {
-    if (scopedSelectableItems.length === 0) return false;
-    return scopedSelectableItems.every((p) => selectedPwaIds.has(p.id));
-  }, [scopedSelectableItems, selectedPwaIds]);
 
   // Match count for time window
   const timeWindowMatchCount = useMemo(() => {
@@ -342,240 +298,195 @@ export default function App() {
     return buildChromeProfileFilterOptions(pwas, chromeProfiles);
   }, [pwas, chromeProfiles]);
 
-  // Duplicate detection
-  const sameProfileDedupeAll = useMemo(() => findSameProfileDuplicateGroups(pwas), [pwas]);
-  const activeDedupePlan = useMemo(() => {
-    if (dedupeTargetIds === null) return null;
-    const scopeSet = dedupeTargetIds.length > 0 ? new Set(dedupeTargetIds) : undefined;
-    return findSameProfileDuplicateGroups(pwas, scopeSet);
-  }, [pwas, dedupeTargetIds]);
+  // Flag & Folder breakdowns for ControlToolbar
+  const flagBreakdown = useMemo(() => countPWAFlagBreakdown(pwas, todayStr), [pwas, todayStr]);
+  const flagCounts = useMemo(() => countPWAFlags(pwas, todayStr), [pwas, todayStr]);
 
-  const dedupePreviewGroups: DedupePreviewGroup[] = useMemo(() => {
-    if (!activeDedupePlan) return [];
-    return activeDedupePlan.groups.map((g) => ({
-      profileLabel: g.profileLabel,
-      keeper: g.keeper,
-      duplicates: g.duplicates,
-    }));
-  }, [activeDedupePlan]);
+  const { folderItemCounts, unfiledCount } = useMemo(() => {
+    const counts: Record<string, number> = {};
+    const validFolderIds = new Set(folders.map((f) => f.id));
+    folders.forEach((f) => {
+      counts[f.id] = getFolderStats(folders, pwas, f.id, todayStr).totalCount;
+    });
+    const unfiled = pwas.filter((p) => !p.folderId || !validFolderIds.has(p.folderId)).length;
+    return { folderItemCounts: counts, unfiledCount: unfiled };
+  }, [folders, pwas, todayStr]);
 
-  // Effective target IDs for ControlToolbar bulk menu (selected if >=1 selected, else all scoped visible)
-  const getToolbarTargetIds = useCallback(() => {
-    if (selectedPwaIds.size > 0) return Array.from(selectedPwaIds);
-    return scopedSelectableItems.map((p) => p.id);
-  }, [selectedPwaIds, scopedSelectableItems]);
+  const sameProfileDedupePlan = useMemo(() => findSameProfileDuplicateGroups(pwas), [pwas]);
 
-  // Selection handlers
+  // Selection handlers (respecting visual group order + shift/ctrl modifiers)
+  const orderedSelectableIds = useMemo(
+    () => getVisuallyOrderedPWAIds(filteredPwas, groupByGroup),
+    [filteredPwas, groupByGroup]
+  );
+
   const handleToggleSelectPwa = useCallback(
     (
       id: string,
-      modifiers: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; fromCheckbox?: boolean } = {}
+      modifiers:
+        | boolean
+        | { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; fromCheckbox?: boolean } = false
     ) => {
-      const result = computeCardSelection(selectedPwaIds, lastSelectedId, id, orderedSelectableIds, modifiers);
-      setSelectedPwaIds(result.selectedIds);
-      setLastSelectedId(result.lastSelectedId);
+      const modObj =
+        typeof modifiers === 'boolean'
+          ? { shiftKey: modifiers, ctrlKey: false, metaKey: false, fromCheckbox: true }
+          : modifiers;
+
+      setSelectedPwaIds((prev) => {
+        const res = computeCardSelection(
+          prev,
+          lastSelectedId,
+          id,
+          orderedSelectableIds,
+          modObj
+        );
+        setLastSelectedId(res.lastSelectedId);
+        return res.selectedIds;
+      });
     },
-    [selectedPwaIds, lastSelectedId, orderedSelectableIds]
+    [orderedSelectableIds, lastSelectedId]
   );
 
   const handleSelectAll = useCallback(() => {
-    if (scopedSelectableItems.length === 0) return;
-    if (allScopedSelected) {
-      setSelectedPwaIds((prev) => {
-        const next = new Set(prev);
-        scopedSelectableItems.forEach((p) => next.delete(p.id));
-        return next;
-      });
+    if (
+      filteredPwas.length > 0 &&
+      filteredPwas.every((p) => selectedPwaIds.has(p.id))
+    ) {
+      setSelectedPwaIds(new Set());
     } else {
-      setSelectedPwaIds((prev) => {
-        const next = new Set(prev);
-        scopedSelectableItems.forEach((p) => next.add(p.id));
-        return next;
-      });
+      setSelectedPwaIds(new Set(filteredPwas.map((p) => p.id)));
     }
-  }, [scopedSelectableItems, allScopedSelected]);
+  }, [filteredPwas, selectedPwaIds]);
 
-  // Single PWA patch helper
-  const patchSinglePwa = useCallback(
-    async (pwaId: string, patch: Record<string, unknown>) => {
+  const selectedPwaItems = useMemo(
+    () => pwas.filter((p) => selectedPwaIds.has(p.id)),
+    [pwas, selectedPwaIds]
+  );
+
+  // Single-item handlers shared across views
+  const handleLaunchPwa = useCallback(
+    async (item: PWAItem) => {
       try {
-        const res = await fetch(`/api/pwas/${encodeURIComponent(pwaId)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
-        });
-        if (res.ok) {
-          await loadData(true);
-        }
-      } catch (err) {
-        console.error(err);
+        await fetch(`/api/pwas/${encodeURIComponent(item.id)}/launch`, { method: 'POST' });
+        await loadData(true);
+      } catch (e) {
+        console.error(e);
       }
     },
     [loadData]
   );
 
-  const handleToggleFlag = useCallback(
-    async (item: PWAItem, flag: DailyFlagKey, state?: DailyFlagState | null) => {
-      const updated = togglePWAFlag(item, flag, todayStr, state);
-      await patchSinglePwa(item.id, { flags: updated.flags });
-    },
-    [todayStr, patchSinglePwa]
-  );
-
-  const handleUpdateMoneyDate = useCallback(
-    async (item: PWAItem, moneyDate: string) => {
-      const updated = updatePWAMoneyDate(item, moneyDate);
-      await patchSinglePwa(item.id, { flags: updated.flags });
-    },
-    [patchSinglePwa]
-  );
-
-  // Bulk handlers
-  const handleConfirmDelete = useCallback(async () => {
-    if (deleteTargetIds.length === 0) return;
-    try {
-      if (deleteTargetIds.length === 1) {
-        const res = await fetch(`/api/pwas/${encodeURIComponent(deleteTargetIds[0])}`, {
-          method: 'DELETE',
-        });
-        if (res.ok) {
-          setSelectedPwaIds((prev) => {
-            const next = new Set(prev);
-            next.delete(deleteTargetIds[0]);
-            return next;
-          });
-        }
-      } else {
-        const res = await fetch('/api/pwas/bulk-delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ids: deleteTargetIds }),
-        });
-        if (res.ok) {
-          setSelectedPwaIds((prev) => {
-            const next = new Set(prev);
-            deleteTargetIds.forEach((id) => next.delete(id));
-            return next;
-          });
-        }
-      }
-      setDeleteTargetIds([]);
-      await loadData(true);
-    } catch (e) {
-      console.error(e);
-    }
-  }, [deleteTargetIds, loadData]);
-
-  const handleConfirmDedupe = useCallback(async () => {
-    if (!activeDedupePlan || activeDedupePlan.totalDuplicates === 0) {
-      setDedupeTargetIds(null);
-      return;
-    }
-    try {
-      const scopeSet =
-        dedupeTargetIds && dedupeTargetIds.length > 0 ? new Set(dedupeTargetIds) : undefined;
-      const { plan } = removeSameProfileDuplicates(pwas, scopeSet);
-      const removedIds = Array.from(plan.duplicateIds);
-      const res = await fetch('/api/pwas/state', {
-        method: 'POST',
+  const handleToggleStatusPwa = useCallback(
+    async (item: PWAItem) => {
+      const accessed = isAccessedToday(item.lastAccessedDate, todayStr);
+      await fetch(`/api/pwas/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          items: plan.updatedKeepers,
-          deletedIds: removedIds,
+          lastAccessedDate: accessed ? null : formatDateToLocalLogIso(new Date()),
         }),
-      });
-      if (res.ok) {
-        setSelectedPwaIds((prev) => {
-          const next = new Set(prev);
-          removedIds.forEach((id) => next.delete(id));
-          return next;
-        });
-        setNoticeBanner({
-          type: 'info',
-          message: `${removedIds.length} duplicata(s) no mesmo perfil removida(s) e histórico consolidado.`,
-        });
-        await loadData(true);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setDedupeTargetIds(null);
-    }
-  }, [activeDedupePlan, dedupeTargetIds, pwas, loadData]);
-
-  const handleOpenDedupeModal = useCallback(
-    (targetIds?: string[]) => {
-      const scopeSet = targetIds && targetIds.length > 0 ? new Set(targetIds) : undefined;
-      const plan = findSameProfileDuplicateGroups(pwas, scopeSet);
-      if (plan.totalDuplicates === 0) {
-        setNoticeBanner({
-          type: 'info',
-          message: 'Nenhuma duplicata encontrada dentro do mesmo perfil do Chrome.',
-        });
-        return;
-      }
-      setDedupeTargetIds(targetIds && targetIds.length > 0 ? targetIds : []);
-    },
-    [pwas]
-  );
-
-  const handleBatchStatus = useCallback(
-    async (ids: string[], mode: 'accessed' | 'pending' | 'toggle') => {
-      if (ids.length === 0) return;
-      await fetch('/api/pwas/batch-status', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, mode }),
-      });
-      await loadData(true);
-    },
-    [loadData]
-  );
-
-  const handleBatchRating = useCallback(
-    async (ids: string[], rating: number) => {
-      if (ids.length === 0) return;
-      await fetch('/api/pwas/batch-rating', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, rating }),
-      });
-      await loadData(true);
-    },
-    [loadData]
-  );
-
-  const handleBatchDailyFlag = useCallback(
-    async (ids: string[], flag: DailyFlagKey, activeOrState: boolean | DailyFlagState | null) => {
-      if (ids.length === 0) return;
-      await fetch('/api/pwas/batch-flags', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, flag, state: activeOrState, todayStr }),
       });
       await loadData(true);
     },
     [todayStr, loadData]
   );
 
-  const handleBatchClearFlags = useCallback(
-    async (ids: string[], options: { clearDaily?: boolean; clearMoneyDate?: boolean }) => {
-      if (ids.length === 0) return;
-      await fetch('/api/pwas/batch-flags', {
-        method: 'POST',
+  const handleUpdateNotePwa = useCallback(
+    async (item: PWAItem, newNote: string) => {
+      await fetch(`/api/pwas/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ids,
-          clearDaily: options.clearDaily ?? true,
-          clearMoneyDate: options.clearMoneyDate ?? false,
-        }),
+        body: JSON.stringify({ notes: newNote }),
       });
       await loadData(true);
     },
     [loadData]
   );
 
-  const handleBatchFolder = useCallback(
+  const handleTogglePinPwa = useCallback(
+    async (item: PWAItem) => {
+      await fetch(`/api/pwas/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pinned: !item.pinned }),
+      });
+      await loadData(true);
+    },
+    [loadData]
+  );
+
+  const handleSetRatingPwa = useCallback(
+    async (item: PWAItem, rating: number) => {
+      await fetch(`/api/pwas/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rating }),
+      });
+      await loadData(true);
+    },
+    [loadData]
+  );
+
+  const handleToggleFlagPwa = useCallback(
+    async (item: PWAItem, flag: DailyFlagKey, nextState?: DailyFlagState | null) => {
+      const updated = togglePWAFlag(item, flag, todayStr, nextState);
+      await fetch(`/api/pwas/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ flags: updated.flags || {} }),
+      });
+      await loadData(true);
+    },
+    [todayStr, loadData]
+  );
+
+  const handleUpdateMoneyDatePwa = useCallback(
+    async (item: PWAItem, moneyDate: string) => {
+      const updated = updatePWAMoneyDate(item, moneyDate);
+      await fetch(`/api/pwas/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ flags: updated.flags || {} }),
+      });
+      await loadData(true);
+    },
+    [loadData]
+  );
+
+  const handleRefreshIconPwa = useCallback(
+    async (item: PWAItem) => {
+      setActivityStatus((s) => ({
+        ...s,
+        isUpdatingIcons: true,
+        iconsLabel: `Atualizando ícone de ${item.name}...`,
+      }));
+      try {
+        await fetch('/api/pwas/refresh-icons', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: [item.id] }),
+        });
+        await loadData(true);
+      } finally {
+        setActivityStatus((s) => ({ ...s, isUpdatingIcons: false, iconsLabel: null }));
+      }
+    },
+    [loadData]
+  );
+
+  const handleSaveCustomIconPwa = useCallback(
+    async (item: PWAItem, iconDataUrl: string) => {
+      await fetch(`/api/pwas/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ icon: iconDataUrl }),
+      });
+      await loadData(true);
+    },
+    [loadData]
+  );
+
+  const handleMoveToFolder = useCallback(
     async (ids: string[], folderId: string | null) => {
       if (ids.length === 0) return;
       await fetch('/api/pwas/batch-folder', {
@@ -588,49 +499,179 @@ export default function App() {
     [loadData]
   );
 
-  const handleCreateAndAssignFolder = useCallback(
-    async (folderName: string) => {
-      const cleanName = folderName.trim();
-      if (!cleanName || selectedPwaIds.size === 0) return;
-      const res = await fetch('/api/folders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: cleanName }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const createdId = data?.folder?.id || null;
-        if (createdId) {
-          await handleBatchFolder(Array.from(selectedPwaIds), createdId);
-          return;
+  const requestDeleteSingle = useCallback(
+    (id: string) => {
+      const target = pwas.find((p) => p.id === id);
+      if (!target) return;
+      setDeleteConfirmState({ items: [target], mode: 'delete' });
+    },
+    [pwas]
+  );
+
+  const requestDeleteSelected = useCallback(() => {
+    if (selectedPwaItems.length === 0) return;
+    setDeleteConfirmState({ items: selectedPwaItems, mode: 'delete' });
+  }, [selectedPwaItems]);
+
+  const requestDedupeSameProfile = useCallback(() => {
+    if (sameProfileDedupePlan.totalDuplicates === 0) {
+      showToast('Nenhuma duplicada dentro do mesmo perfil encontrada.', 'info');
+      return;
+    }
+    const dedupeGroups: DedupePreviewGroup[] = sameProfileDedupePlan.groups.map((g) => ({
+      profileLabel: g.profileLabel,
+      keeper: g.keeper,
+      duplicates: g.duplicates,
+    }));
+    setDeleteConfirmState({
+      items: sameProfileDedupePlan.duplicateItems,
+      mode: 'dedupe',
+      dedupeGroups,
+    });
+  }, [sameProfileDedupePlan, showToast]);
+
+  const handleConfirmDeleteOrDedupe = useCallback(async () => {
+    if (!deleteConfirmState) return;
+    const { items: targetItems, mode } = deleteConfirmState;
+    const ids = targetItems.map((i) => i.id);
+    setDeleteConfirmState(null);
+
+    try {
+      if (mode === 'dedupe') {
+        for (const keeper of sameProfileDedupePlan.updatedKeepers) {
+          await fetch(`/api/pwas/${encodeURIComponent(keeper.id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              notes: keeper.notes,
+              rating: keeper.rating,
+              flags: keeper.flags,
+              accessCount: keeper.accessCount,
+              lastAccessedDate: keeper.lastAccessedDate,
+              accessHistory: keeper.accessHistory,
+              accessLogs: keeper.accessLogs,
+            }),
+          });
         }
       }
-      await loadData(true);
-    },
-    [selectedPwaIds, handleBatchFolder, loadData]
-  );
 
-  const handleBatchGroup = useCallback(
-    async (ids: string[], groupName: string) => {
-      if (ids.length === 0 || !groupName.trim()) return;
-      await fetch('/api/pwas/batch-group', {
+      if (ids.length === 1 && mode === 'delete') {
+        await fetch(`/api/pwas/${encodeURIComponent(ids[0])}`, { method: 'DELETE' });
+      } else if (ids.length > 0) {
+        await fetch('/api/pwas/bulk-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids }),
+        });
+      }
+
+      setSelectedPwaIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      await loadData(true);
+      showToast(
+        mode === 'dedupe'
+          ? `${ids.length} duplicada(s) consolidada(s) e removida(s).`
+          : `${ids.length} PWA(s) removida(s).`,
+        'success'
+      );
+    } catch (e) {
+      console.error(e);
+      showToast('Falha ao excluir itens selecionados.', 'error');
+    }
+  }, [deleteConfirmState, sameProfileDedupePlan.updatedKeepers, loadData, showToast]);
+
+  // Bulk action handlers
+  const handleBulkStatus = useCallback(
+    async (mode: 'accessed' | 'pending' | 'toggle') => {
+      if (selectedPwaIds.size === 0) return;
+      await fetch('/api/pwas/batch-status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, group: groupName.trim() }),
+        body: JSON.stringify({ ids: Array.from(selectedPwaIds), mode }),
       });
       await loadData(true);
     },
-    [loadData]
+    [selectedPwaIds, loadData]
   );
 
+  const handleBulkRating = useCallback(
+    async (rating: number) => {
+      if (selectedPwaIds.size === 0) return;
+      await fetch('/api/pwas/batch-rating', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: Array.from(selectedPwaIds), rating }),
+      });
+      await loadData(true);
+    },
+    [selectedPwaIds, loadData]
+  );
+
+  const handleBulkSetDailyFlag = useCallback(
+    async (flag: DailyFlagKey, activeOrState: boolean | DailyFlagState | null) => {
+      if (selectedPwaIds.size === 0) return;
+      await fetch('/api/pwas/batch-flags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: Array.from(selectedPwaIds),
+          flag,
+          state: activeOrState,
+        }),
+      });
+      await loadData(true);
+    },
+    [selectedPwaIds, loadData]
+  );
+
+  const handleBulkClearFlags = useCallback(
+    async (options: { clearDaily?: boolean; clearMoneyDate?: boolean } = { clearDaily: true, clearMoneyDate: true }) => {
+      if (selectedPwaIds.size === 0) return;
+      await fetch('/api/pwas/batch-flags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: Array.from(selectedPwaIds),
+          clearDaily: options.clearDaily !== false,
+          clearMoneyDate: Boolean(options.clearMoneyDate),
+        }),
+      });
+      await loadData(true);
+    },
+    [selectedPwaIds, loadData]
+  );
+
+  const handleBulkRefreshIcons = useCallback(async () => {
+    const ids = Array.from(selectedPwaIds);
+    if (ids.length === 0) return;
+    setActivityStatus((s) => ({
+      ...s,
+      isUpdatingIcons: true,
+      iconsLabel: `Atualizando ${ids.length} ícone(s)...`,
+    }));
+    try {
+      await fetch('/api/pwas/refresh-icons', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      });
+      await loadData(true);
+    } finally {
+      setActivityStatus((s) => ({ ...s, isUpdatingIcons: false, iconsLabel: null }));
+    }
+  }, [selectedPwaIds, loadData]);
+
   const handleBulkProfileChange = useCallback(
-    async (ids: string[], profileDirectory: string | null) => {
-      if (ids.length === 0) return;
+    async (profileDirectory: string | null) => {
+      if (selectedPwaIds.size === 0) return;
       try {
         const res = await fetch('/api/pwas/bulk-profile', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ids, profileDirectory }),
+          body: JSON.stringify({ ids: Array.from(selectedPwaIds), profileDirectory }),
         });
         if (res.ok) {
           await loadData(true);
@@ -639,196 +680,85 @@ export default function App() {
         console.error(e);
       }
     },
-    [loadData]
+    [selectedPwaIds, loadData]
   );
 
-  const handleRefreshIcons = useCallback(
-    async (ids?: string[]) => {
-      try {
-        setActivityStatus((s) => ({ ...s, isUpdatingIcons: true, iconsLabel: 'Atualizando ícones...' }));
-        await fetch('/api/pwas/refresh-icons', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
-        });
-        await loadData(true);
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setActivityStatus((s) => ({ ...s, isUpdatingIcons: false, iconsLabel: null }));
-      }
-    },
-    [loadData]
-  );
-
-  const handleBatchExtractUrls = useCallback(() => {
-    if (selectedPwaIds.size === 0) return;
-    extractPWAsToMarkdown(pwas, selectedPwaIds, chromeProfiles);
-    setNoticeBanner({
-      type: 'info',
-      message: `${selectedPwaIds.size} URL(s) exportada(s) em arquivo Markdown (.md).`,
-    });
-  }, [pwas, selectedPwaIds, chromeProfiles]);
-
-  const handleSyncProfileHistory = useCallback(async () => {
-    try {
-      setIsSyncingHistory(true);
-      setActivityStatus((s) => ({ ...s, isExecuting: true, executingLabel: 'Sincronizando histórico...' }));
-      const res = await fetch('/api/pwas/history/sync', {
+  const handleBulkAssignGroup = useCallback(
+    async (groupName: string) => {
+      if (selectedPwaIds.size === 0) return;
+      await fetch('/api/pwas/batch-group', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: pwas }),
+        body: JSON.stringify({ ids: Array.from(selectedPwaIds), group: groupName }),
+      });
+      await loadData(true);
+    },
+    [selectedPwaIds, loadData]
+  );
+
+  const handleCreateAndAssignFolder = useCallback(
+    async (folderName: string) => {
+      const res = await fetch('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: folderName }),
       });
       if (res.ok) {
         const data = await res.json();
-        await loadData(true);
-        setNoticeBanner({
-          type: 'info',
-          message: `Histórico verificado em ${data?.profilesScanned || 0} perfil(is) do Chrome.`,
-        });
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setIsSyncingHistory(false);
-      setActivityStatus((s) => ({ ...s, isExecuting: false, executingLabel: null }));
-    }
-  }, [pwas, loadData]);
-
-  const handleSelectMarkdownStatusFile = useCallback(
-    async (file: File) => {
-      try {
-        const content = await file.text();
-        const { updatedItems, matchedCount, markedAccessedCount } = applyMarkdownAccessUpdates(
-          pwas,
-          content,
-          { todayStr }
-        );
-        if (matchedCount === 0) {
-          setNoticeBanner({
-            type: 'error',
-            message: 'Nenhuma PWA correspondente foi encontrada no arquivo .md selecionado.',
-          });
-          return;
-        }
-        const res = await fetch('/api/pwas/state', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: updatedItems }),
-        });
-        if (res.ok) {
+        const newFolderId = data?.folder?.id || null;
+        if (newFolderId && selectedPwaIds.size > 0) {
+          await handleMoveToFolder(Array.from(selectedPwaIds), newFolderId);
+        } else {
           await loadData(true);
-          setNoticeBanner({
-            type: 'info',
-            message: `Markdown importado: ${matchedCount} PWA(s) atualizada(s) (${markedAccessedCount} marcada(s) como acessada(s) hoje).`,
-          });
         }
-      } catch (err) {
-        console.error(err);
-        setNoticeBanner({
-          type: 'error',
-          message: 'Falha ao processar o arquivo Markdown (.md).',
-        });
       }
     },
-    [pwas, todayStr, loadData]
-  );
-
-  const handleLaunchPwa = useCallback(
-    async (item: PWAItem) => {
-      try {
-        const res = await fetch('/api/launch-pwa', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: item.id,
-            name: item.name,
-            url: item.url,
-            rawFileName: item.rawFileName,
-            appId: item.appId,
-            profileDirectory: item.profileDirectory,
-            execLine: item.execLine,
-            desktopPath: item.desktopPath,
-            clonedFromId: item.clonedFromId,
-            todayStr,
-          }),
-        });
-        const data = res.ok ? await res.json().catch(() => null) : null;
-        if (data && data.launchedNative === false && (data.fallbackUrl || item.url)) {
-          const targetUrl = String(data.fallbackUrl || item.url);
-          if (/^https?:\/\//i.test(targetUrl)) {
-            const link = document.createElement('a');
-            link.href = targetUrl;
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-          }
-        }
-        await loadData(true);
-      } catch (e) {
-        console.error(e);
-      }
-    },
-    [todayStr, loadData]
+    [selectedPwaIds, handleMoveToFolder, loadData]
   );
 
   const handleStartWorkSession = useCallback(
     async (selectedOnly: boolean = true) => {
-      const targetItems =
+      const targetIds =
         selectedOnly && selectedPwaIds.size > 0
-          ? pwas.filter((p) => selectedPwaIds.has(p.id))
-          : filteredPwas;
-      const targetIds = targetItems.map((p) => p.id);
-
+          ? Array.from(selectedPwaIds)
+          : filteredPwas.map((p) => p.id);
       if (targetIds.length === 0) {
-        setNoticeBanner({
-          type: 'error',
-          message: 'Nenhuma PWA selecionada ou disponível para iniciar a sessão de trabalho.',
-        });
+        showToast('Selecione pelo menos uma PWA para iniciar a sessão de trabalho.', 'error');
         return;
       }
-
-      const canLaunchNative = Boolean(
-        typeof window !== 'undefined' &&
-          (window as unknown as { __HUB_CAN_LAUNCH_NATIVE__?: boolean }).__HUB_CAN_LAUNCH_NATIVE__
-      );
-
       try {
-        setNoticeBanner(null);
-        setActivityStatus((s) => ({ ...s, isExecuting: true, executingLabel: 'Iniciando sessão de trabalho...' }));
+        setActivityStatus((s) => ({
+          ...s,
+          isExecuting: true,
+          executingLabel: 'Iniciando sessão de trabalho...',
+        }));
         const res = await fetch('/api/work-sessions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            pwaIds: targetIds,
-            items: targetItems,
-            openWindow: canLaunchNative,
-          }),
+          body: JSON.stringify({ pwaIds: targetIds }),
         });
         const data = await res.json();
         if (res.ok && data.session) {
           setActiveSession(data.session);
-          setUrlSessionId(data.session.id);
-          setShowWorkPage(true);
+          if (data.launchedNative) {
+            showToast(
+              `Sessão aberta em nova janela do Chrome (${data.session.profileDirectory}).`,
+              'success'
+            );
+          } else {
+            openWorkSessionView(data.session.id);
+          }
         } else {
-          setNoticeBanner({
-            type: 'error',
-            message: data.error || 'Falha ao iniciar a sessão de trabalho.',
-          });
+          showToast(data.error || 'Falha ao iniciar a sessão de trabalho.', 'error');
         }
       } catch (e) {
         console.error(e);
-        setNoticeBanner({
-          type: 'error',
-          message: 'Erro de conexão ao iniciar a sessão de trabalho.',
-        });
+        showToast('Erro de conexão ao iniciar sessão de trabalho.', 'error');
       } finally {
         setActivityStatus((s) => ({ ...s, isExecuting: false, executingLabel: null }));
       }
     },
-    [selectedPwaIds, pwas, filteredPwas]
+    [selectedPwaIds, filteredPwas, openWorkSessionView, showToast]
   );
 
   const handleMarkAllToday = useCallback(async () => {
@@ -849,6 +779,47 @@ export default function App() {
     }
   }, [loadData]);
 
+  const handleToggleFlagFilter = useCallback((flag: FlagFilterKey) => {
+    setFlagFilters((prev) =>
+      prev.includes(flag) ? prev.filter((f) => f !== flag) : [...prev, flag]
+    );
+  }, []);
+
+  const handleImportMarkdownFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const result = applyMarkdownAccessUpdates(pwas, text, { todayStr });
+        if (result.matchedCount === 0) {
+          showToast('Nenhuma PWA correspondente encontrada no arquivo Markdown.', 'error');
+          return;
+        }
+        for (const updated of result.updatedItems) {
+          await fetch(`/api/pwas/${encodeURIComponent(updated.id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              lastAccessedDate: updated.lastAccessedDate ?? null,
+              accessCount: updated.accessCount,
+              accessLogs: updated.accessLogs,
+              accessHistory: updated.accessHistory,
+              profileDirectory: updated.profileDirectory ?? null,
+            }),
+          });
+        }
+        await loadData(true);
+        showToast(
+          `Markdown aplicado: ${result.markedAccessedCount} acessada(s), ${result.markedPendingCount} pendente(s).`,
+          'success'
+        );
+      } catch (e) {
+        console.error(e);
+        showToast('Falha ao importar marcações do arquivo Markdown.', 'error');
+      }
+    },
+    [pwas, todayStr, loadData, showToast]
+  );
+
   const todayDisplay = useMemo(
     () =>
       new Date().toLocaleDateString('pt-BR', {
@@ -859,7 +830,7 @@ export default function App() {
     []
   );
 
-  // If in dedicated Work Session view mode
+  // Dedicated Work Session view mode
   if (showWorkPage && (urlSessionId || (activeSession && activeSession.status === 'active'))) {
     const targetSessionId = urlSessionId || activeSession?.id || '';
     return (
@@ -870,30 +841,14 @@ export default function App() {
           folders={folders}
           existingGroups={groups}
           availableProfiles={chromeProfiles}
-          onRefreshState={async () => {
-            await loadData(true);
-            await refreshActiveSession();
-          }}
+          onRefreshState={refreshStateSilent}
           onOpenExtensionControls={() => setIsExtensionModalOpen(true)}
-          onBackToHub={() => {
-            setShowWorkPage(false);
-            if (typeof window !== 'undefined' && window.location.search.includes('workSession')) {
-              const url = new URL(window.location.href);
-              url.searchParams.delete('workSession');
-              window.history.replaceState({}, '', url.pathname + url.search);
-              setUrlSessionId(null);
-            }
-            void loadData(true);
-            void refreshActiveSession();
-          }}
+          onBackToHub={closeWorkSessionView}
         />
         {isExtensionModalOpen && (
           <ExtensionControlsModal
             isOpen={isExtensionModalOpen}
-            onClose={() => {
-              setIsExtensionModalOpen(false);
-              void loadData(true);
-            }}
+            onClose={() => setIsExtensionModalOpen(false)}
           />
         )}
       </ErrorBoundary>
@@ -908,18 +863,19 @@ export default function App() {
           stats={stats}
           todayDisplay={todayDisplay}
           onSelectDesktopFiles={async (files) => {
+            const formData = new FormData();
+            for (let i = 0; i < files.length; i++) {
+              formData.append('desktopFiles', files[i]);
+            }
             try {
-              setActivityStatus((s) => ({ ...s, isExecuting: true, executingLabel: 'Importando PWAs...' }));
-              const filePayloads = await Promise.all(
-                Array.from(files).map(async (f) => ({
-                  name: f.name,
-                  content: await f.text(),
-                }))
-              );
+              setActivityStatus((s) => ({
+                ...s,
+                isExecuting: true,
+                executingLabel: 'Importando PWAs...',
+              }));
               const res = await fetch('/api/desktop/upload', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ files: filePayloads }),
+                body: formData,
               });
               if (res.ok) await loadData(true);
             } catch (e) {
@@ -934,10 +890,28 @@ export default function App() {
           onOpenAutostartModal={() => setIsAutostartModalOpen(true)}
           onMarkAllToday={handleMarkAllToday}
           onResetToday={handleResetToday}
-          onRefreshAllIcons={() => void handleRefreshIcons()}
+          onRefreshAllIcons={async () => {
+            try {
+              setActivityStatus((s) => ({
+                ...s,
+                isUpdatingIcons: true,
+                iconsLabel: 'Atualizando ícones...',
+              }));
+              await fetch('/api/pwas/refresh-icons', { method: 'POST' });
+              await loadData(true);
+            } catch (e) {
+              console.error(e);
+            } finally {
+              setActivityStatus((s) => ({ ...s, isUpdatingIcons: false, iconsLabel: null }));
+            }
+          }}
           onRescanLocalPWAs={async () => {
             try {
-              setActivityStatus((s) => ({ ...s, isRunningScript: true, scriptLabel: 'Buscando apps do Chrome...' }));
+              setActivityStatus((s) => ({
+                ...s,
+                isRunningScript: true,
+                scriptLabel: 'Buscando apps do Chrome...',
+              }));
               await fetch('/api/desktop/rescan', { method: 'POST' });
               await loadData(true);
             } catch (e) {
@@ -946,16 +920,45 @@ export default function App() {
               setActivityStatus((s) => ({ ...s, isRunningScript: false, scriptLabel: null }));
             }
           }}
-          onSyncProfileHistory={() => void handleSyncProfileHistory()}
-          isSyncingHistory={isSyncingHistory}
-          onSelectMarkdownStatusFile={(file) => void handleSelectMarkdownStatusFile(file)}
-          onRemoveSameProfileDuplicates={() => handleOpenDedupeModal()}
-          sameProfileDuplicatesCount={sameProfileDedupeAll.totalDuplicates}
+          onSelectMarkdownStatusFile={(file) => void handleImportMarkdownFile(file)}
+          onRemoveSameProfileDuplicates={requestDedupeSameProfile}
+          sameProfileDuplicatesCount={sameProfileDedupePlan.totalDuplicates}
           onOpenExtensionControls={() => setIsExtensionModalOpen(true)}
           activityStatus={activityStatus}
         />
 
-        {/* ControlToolbar: filtros, perfil, janela, modos, seleção, em massa, pastas e grupos */}
+        {/* Non-blocking feedback toast */}
+        {toastNotice && (
+          <div
+            role="status"
+            className={`mx-4 mt-2 px-3 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
+              toastNotice.tone === 'error'
+                ? 'bg-rose-950/70 border-rose-500/40 text-rose-200'
+                : toastNotice.tone === 'success'
+                ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-200'
+                : 'bg-sky-950/70 border-sky-500/40 text-sky-200'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              {toastNotice.tone === 'error' ? (
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{toastNotice.text}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setToastNotice(null)}
+              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              aria-label="Fechar aviso"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* ControlToolbar */}
         <ControlToolbar
           search={searchQuery}
           onSearchChange={setSearchQuery}
@@ -966,9 +969,13 @@ export default function App() {
           onOpenGroupManager={() => setIsGroupManagerOpen(true)}
           folders={folders}
           selectedFolder={selectedFolderId || 'all'}
-          onFolderChange={(folderId) => setSelectedFolderId(folderId === 'all' ? null : folderId)}
+          onFolderChange={(folderId) =>
+            setSelectedFolderId(folderId === 'all' || !folderId ? null : folderId)
+          }
           onOpenFolderManager={() => setIsFolderManagerOpen(true)}
-          onDropPwaOnFolder={(pwaIds, targetFolderId) => void handleBatchFolder(pwaIds, targetFolderId)}
+          onDropPwaOnFolder={(pwaIds, targetFolderId) =>
+            void handleMoveToFolder(pwaIds, targetFolderId)
+          }
           unfiledCount={unfiledCount}
           folderItemCounts={folderItemCounts}
           statusFilter={statusFilter}
@@ -982,11 +989,7 @@ export default function App() {
           flagFilters={flagFilters}
           flagCounts={flagCounts}
           flagBreakdown={flagBreakdown}
-          onToggleFlagFilter={(flag) =>
-            setFlagFilters((prev) =>
-              prev.includes(flag) ? prev.filter((f) => f !== flag) : [...prev, flag]
-            )
-          }
+          onToggleFlagFilter={handleToggleFlagFilter}
           onClearFlagFilters={() => setFlagFilters([])}
           timeWindow={timeWindow}
           onTimeWindowChange={setTimeWindow}
@@ -995,79 +998,52 @@ export default function App() {
           onDensityChange={setViewDensity}
           sortBy={sortBy}
           onSortByChange={setSortBy}
-          groupByGroup={groupByGroup}
-          onToggleGroupByGroup={() => setGroupByGroup((v) => !v)}
           totalCount={stats.total}
           pendingCount={stats.pendingTodayCount}
           accessedCount={stats.accessedTodayCount}
+          groupByGroup={groupByGroup}
+          onToggleGroupByGroup={() => setGroupByGroup((v) => !v)}
           selectedCount={selectedPwaIds.size}
-          selectableCount={scopedSelectableItems.length}
-          allSelected={allScopedSelected}
+          selectableCount={filteredPwas.length}
+          allSelected={
+            filteredPwas.length > 0 && filteredPwas.every((p) => selectedPwaIds.has(p.id))
+          }
           onToggleSelectAll={handleSelectAll}
           onDeselectAll={() => setSelectedPwaIds(new Set())}
-          onBulkSetRating={(rating) => void handleBatchRating(getToolbarTargetIds(), rating)}
-          onBulkSetStatus={(mode) => void handleBatchStatus(getToolbarTargetIds(), mode)}
-          onBulkSetProfile={(prof) => void handleBulkProfileChange(getToolbarTargetIds(), prof)}
-          onBulkSetDailyFlag={(flag, state) => void handleBatchDailyFlag(getToolbarTargetIds(), flag, state)}
+          onBulkSetRating={(rating) => void handleBulkRating(rating)}
+          onBulkSetStatus={(mode) => void handleBulkStatus(mode)}
+          onBulkSetProfile={handleBulkProfileChange}
+          onBulkSetDailyFlag={(flag, state) => void handleBulkSetDailyFlag(flag, state)}
           onBulkClearFlags={() =>
-            void handleBatchClearFlags(getToolbarTargetIds(), { clearDaily: true, clearMoneyDate: false })
+            void handleBulkClearFlags({ clearDaily: true, clearMoneyDate: true })
           }
-          onBulkRefreshIcons={() => void handleRefreshIcons(getToolbarTargetIds())}
-          onBulkOpenEdit={() => {
-            if (selectedPwaIds.size === 0 && scopedSelectableItems.length > 0) {
-              setSelectedPwaIds(new Set(scopedSelectableItems.map((p) => p.id)));
-            }
-            setIsBatchEditOpen(true);
-          }}
-          onBulkRemoveDuplicates={() => handleOpenDedupeModal(getToolbarTargetIds())}
-          sameProfileDuplicatesCount={sameProfileDedupeAll.totalDuplicates}
-          onBulkDelete={() => {
-            const ids = getToolbarTargetIds();
-            if (ids.length > 0) setDeleteTargetIds(ids);
-          }}
+          onBulkRefreshIcons={() => void handleBulkRefreshIcons()}
+          onBulkRemoveDuplicates={requestDedupeSameProfile}
+          sameProfileDuplicatesCount={sameProfileDedupePlan.totalDuplicates}
+          onBulkOpenEdit={() => setIsBatchEditOpen(true)}
+          onBulkDelete={requestDeleteSelected}
           onStartWorkSession={() => void handleStartWorkSession(true)}
         />
 
-        {/* Notice banner (replaces native browser alerts inside iframe) */}
-        {noticeBanner && (
-          <div
-            data-testid="notice-banner"
-            className={`mx-4 mt-2 px-3 py-2 rounded-lg border flex items-center justify-between text-xs ${
-              noticeBanner.type === 'error'
-                ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
-                : 'bg-sky-950/60 border-sky-500/40 text-sky-200'
-            }`}
-          >
-            <span>{noticeBanner.message}</span>
-            <button
-              type="button"
-              onClick={() => setNoticeBanner(null)}
-              className="p-0.5 rounded hover:bg-white/10 text-current cursor-pointer"
-              aria-label="Fechar aviso"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Active Work Session notification banner when session exists in background */}
+        {/* Active Work Session notification banner */}
         {activeSession && activeSession.status === 'active' && (
           <div
             data-testid="active-session-banner"
-            className="mx-4 mt-2 px-3 py-2 rounded-lg bg-emerald-950/40 border border-emerald-500/30 flex items-center justify-between text-xs text-neutral-200"
+            className="mx-4 mt-2 px-3 py-2 rounded-lg bg-emerald-950/40 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-200"
           >
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
               <span className="font-semibold text-emerald-300">Sessão de Trabalho Ativa:</span>
               <span className="text-neutral-300">
                 Perfil <strong className="text-white">{activeSession.profileDirectory}</strong> •{' '}
-                {activeSession.items.filter((i) => i.status === 'accessed').length} de {activeSession.items.length} acessadas
+                {activeSession.items.filter((i) => i.status === 'accessed').length} de{' '}
+                {activeSession.items.length} acessadas
               </span>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setShowWorkPage(true)}
+                onClick={() => openWorkSessionView(activeSession.id)}
                 className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-bold transition-colors cursor-pointer inline-flex items-center gap-1"
               >
                 <span>Abrir Página de Trabalho</span>
@@ -1076,7 +1052,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={async () => {
-                  await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/end`, { method: 'POST' });
+                  await fetch(
+                    `/api/work-sessions/${encodeURIComponent(activeSession.id)}/end`,
+                    { method: 'POST' }
+                  );
                   setActiveSession(null);
                   await loadData(true);
                 }}
@@ -1089,7 +1068,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Main Content Area */}
+        {/* Main Content Area (extra bottom padding when BatchActionsBar is visible) */}
         <main className={`flex-1 p-4 overflow-y-auto ${selectedPwaIds.size > 0 ? 'pb-24' : ''}`}>
           {loading ? (
             <div className="flex items-center justify-center h-64 text-slate-400">
@@ -1110,30 +1089,21 @@ export default function App() {
               groupColors={groupColors}
               groupByGroup={groupByGroup}
               selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, { fromCheckbox: true })}
+              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
               onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onLaunch={handleLaunchPwa}
-              onToggleStatus={async (item) => {
-                const isAcc = (item.lastAccessedDate || '').startsWith(todayStr);
-                await patchSinglePwa(item.id, { lastAccessedDate: isAcc ? null : new Date().toISOString() });
-              }}
-              onUpdateNote={async (item, newNote) => {
-                await patchSinglePwa(item.id, { notes: newNote });
-              }}
-              onToggleFlag={(item, flag, state) => void handleToggleFlag(item, flag, state)}
-              onUpdateMoneyDate={(item, moneyDate) => void handleUpdateMoneyDate(item, moneyDate)}
-              onTogglePin={async (item) => {
-                await patchSinglePwa(item.id, { pinned: !item.pinned });
-              }}
-              onSetRating={async (item, rating) => {
-                await patchSinglePwa(item.id, { rating });
-              }}
+              onLaunch={(item) => void handleLaunchPwa(item)}
+              onToggleStatus={(item) => void handleToggleStatusPwa(item)}
+              onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
+              onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
+              onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
+              onTogglePin={(item) => void handleTogglePinPwa(item)}
+              onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
               onEdit={(item) => setEditingPwa(item)}
               onClone={(item) => setCloningPwa(item)}
-              onDelete={(id) => setDeleteTargetIds([id])}
-              onRefreshIcon={(item) => void handleRefreshIcons([item.id])}
-              onSaveCustomIcon={(item, iconDataUrl) => void patchSinglePwa(item.id, { icon: iconDataUrl })}
-              onMoveToFolder={(pwaIds, targetFolderId) => void handleBatchFolder(pwaIds, targetFolderId)}
+              onDelete={requestDeleteSingle}
+              onRefreshIcon={(item) => void handleRefreshIconPwa(item)}
+              onSaveCustomIcon={(item, iconUrl) => void handleSaveCustomIconPwa(item, iconUrl)}
+              onMoveToFolder={(ids, folderId) => void handleMoveToFolder(ids, folderId)}
               onViewHistory={(item) => setHistoryPwa(item)}
             />
           ) : viewDensity === 'mini-cards' ? (
@@ -1141,36 +1111,27 @@ export default function App() {
               items={filteredPwas}
               todayStr={todayStr}
               selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, { fromCheckbox: true })}
+              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
               onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onLaunch={handleLaunchPwa}
+              onLaunch={(item) => void handleLaunchPwa(item)}
             />
           ) : viewDensity === 'dense-grid' ? (
             <DenseGridView
               items={filteredPwas}
               todayStr={todayStr}
               selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, { fromCheckbox: true })}
+              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
               onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onLaunch={handleLaunchPwa}
-              onToggleStatus={async (item) => {
-                const isAcc = (item.lastAccessedDate || '').startsWith(todayStr);
-                await patchSinglePwa(item.id, { lastAccessedDate: isAcc ? null : new Date().toISOString() });
-              }}
-              onUpdateNote={async (item, newNote) => {
-                await patchSinglePwa(item.id, { notes: newNote });
-              }}
-              onToggleFlag={(item, flag, state) => void handleToggleFlag(item, flag, state)}
-              onUpdateMoneyDate={(item, moneyDate) => void handleUpdateMoneyDate(item, moneyDate)}
-              onTogglePin={async (item) => {
-                await patchSinglePwa(item.id, { pinned: !item.pinned });
-              }}
-              onSetRating={async (item, rating) => {
-                await patchSinglePwa(item.id, { rating });
-              }}
+              onLaunch={(item) => void handleLaunchPwa(item)}
+              onToggleStatus={(item) => void handleToggleStatusPwa(item)}
+              onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
+              onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
+              onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
+              onTogglePin={(item) => void handleTogglePinPwa(item)}
+              onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
               onEdit={(item) => setEditingPwa(item)}
               onClone={(item) => setCloningPwa(item)}
-              onDelete={(id) => setDeleteTargetIds([id])}
+              onDelete={requestDeleteSingle}
             />
           ) : viewDensity === 'compact-table' ? (
             <CompactTableView
@@ -1178,28 +1139,19 @@ export default function App() {
               todayStr={todayStr}
               folders={folders}
               selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, { fromCheckbox: true })}
+              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
               onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
-              onLaunch={handleLaunchPwa}
-              onToggleStatus={async (item) => {
-                const isAcc = (item.lastAccessedDate || '').startsWith(todayStr);
-                await patchSinglePwa(item.id, { lastAccessedDate: isAcc ? null : new Date().toISOString() });
-              }}
-              onUpdateNote={async (item, newNote) => {
-                await patchSinglePwa(item.id, { notes: newNote });
-              }}
-              onToggleFlag={(item, flag, state) => void handleToggleFlag(item, flag, state)}
-              onUpdateMoneyDate={(item, moneyDate) => void handleUpdateMoneyDate(item, moneyDate)}
-              onTogglePin={async (item) => {
-                await patchSinglePwa(item.id, { pinned: !item.pinned });
-              }}
-              onSetRating={async (item, rating) => {
-                await patchSinglePwa(item.id, { rating });
-              }}
+              onLaunch={(item) => void handleLaunchPwa(item)}
+              onToggleStatus={(item) => void handleToggleStatusPwa(item)}
+              onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
+              onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
+              onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
+              onTogglePin={(item) => void handleTogglePinPwa(item)}
+              onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
               onEdit={(item) => setEditingPwa(item)}
               onClone={(item) => setCloningPwa(item)}
+              onDelete={requestDeleteSingle}
               onViewHistory={(item) => setHistoryPwa(item)}
-              onDelete={(id) => setDeleteTargetIds([id])}
             />
           ) : (
             <FolderView
@@ -1211,31 +1163,22 @@ export default function App() {
               todayStr={todayStr}
               groupColors={groupColors}
               selectedIds={selectedPwaIds}
-              onToggleSelect={(id) => handleToggleSelectPwa(id, { fromCheckbox: true })}
+              onToggleSelect={(id) => handleToggleSelectPwa(id, false)}
               onSelectCard={(id, mods) => handleToggleSelectPwa(id, mods)}
               onToggleSelectAll={handleSelectAll}
-              onLaunch={handleLaunchPwa}
-              onToggleStatus={async (item) => {
-                const isAcc = (item.lastAccessedDate || '').startsWith(todayStr);
-                await patchSinglePwa(item.id, { lastAccessedDate: isAcc ? null : new Date().toISOString() });
-              }}
-              onUpdateNote={async (item, newNote) => {
-                await patchSinglePwa(item.id, { notes: newNote });
-              }}
-              onToggleFlag={(item, flag, state) => void handleToggleFlag(item, flag, state)}
-              onUpdateMoneyDate={(item, moneyDate) => void handleUpdateMoneyDate(item, moneyDate)}
-              onTogglePin={async (item) => {
-                await patchSinglePwa(item.id, { pinned: !item.pinned });
-              }}
-              onSetRating={async (item, rating) => {
-                await patchSinglePwa(item.id, { rating });
-              }}
+              onLaunch={(item) => void handleLaunchPwa(item)}
+              onToggleStatus={(item) => void handleToggleStatusPwa(item)}
+              onUpdateNote={(item, newNote) => void handleUpdateNotePwa(item, newNote)}
+              onToggleFlag={(item, flag, st) => void handleToggleFlagPwa(item, flag, st)}
+              onUpdateMoneyDate={(item, dt) => void handleUpdateMoneyDatePwa(item, dt)}
+              onTogglePin={(item) => void handleTogglePinPwa(item)}
+              onSetRating={(item, rating) => void handleSetRatingPwa(item, rating)}
               onEdit={(item) => setEditingPwa(item)}
               onClone={(item) => setCloningPwa(item)}
-              onDelete={(id) => setDeleteTargetIds([id])}
-              onRefreshIcon={(item) => void handleRefreshIcons([item.id])}
-              onSaveCustomIcon={(item, iconDataUrl) => void patchSinglePwa(item.id, { icon: iconDataUrl })}
-              onMoveToFolder={(ids, folderId) => void handleBatchFolder(ids, folderId)}
+              onDelete={requestDeleteSingle}
+              onRefreshIcon={(item) => void handleRefreshIconPwa(item)}
+              onSaveCustomIcon={(item, iconUrl) => void handleSaveCustomIconPwa(item, iconUrl)}
+              onMoveToFolder={(ids, folderId) => void handleMoveToFolder(ids, folderId)}
               onCreateFolder={async (name, color, parentId) => {
                 await fetch('/api/folders', {
                   method: 'POST',
@@ -1245,45 +1188,44 @@ export default function App() {
                 await loadData(true);
               }}
               onDeleteFolder={async (folderId) => {
-                await fetch(`/api/folders/${folderId}`, { method: 'DELETE' });
+                await fetch(`/api/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
                 await loadData(true);
               }}
               onOpenFolderManager={() => setIsFolderManagerOpen(true)}
-              onOpenQuickAssign={(folderId) => setQuickAssignFolderId(folderId)}
+              onOpenQuickAssign={(folderId) => {
+                const folder = folders.find((f) => f.id === folderId) || null;
+                setQuickAssignFolder(folder);
+              }}
               onViewHistory={(item) => setHistoryPwa(item)}
             />
           )}
         </main>
 
-        {/* Bottom Contextual Batch Actions Bar (appears automatically when >=1 PWA selected) */}
+        {/* Restored Contextual Bottom Batch Actions Bar */}
         <BatchActionsBar
           selectedCount={selectedPwaIds.size}
-          totalCount={scopedSelectableItems.length}
-          allSelected={allScopedSelected}
+          totalCount={filteredPwas.length}
+          allSelected={
+            filteredPwas.length > 0 && filteredPwas.every((p) => selectedPwaIds.has(p.id))
+          }
           onToggleSelectAll={handleSelectAll}
           onDeselectAll={() => setSelectedPwaIds(new Set())}
-          onBatchSetStatus={(mode) => void handleBatchStatus(Array.from(selectedPwaIds), mode)}
-          onBatchSetRating={(rating) => void handleBatchRating(Array.from(selectedPwaIds), rating)}
-          onBatchSetDailyFlag={(flag, state) =>
-            void handleBatchDailyFlag(Array.from(selectedPwaIds), flag, state)
-          }
-          onBatchClearFlags={(opts) => void handleBatchClearFlags(Array.from(selectedPwaIds), opts)}
-          onBatchRefreshIcons={() => void handleRefreshIcons(Array.from(selectedPwaIds))}
+          onBatchSetStatus={(mode) => void handleBulkStatus(mode)}
+          onBatchSetRating={(rating) => void handleBulkRating(rating)}
+          onBatchSetDailyFlag={(flag, state) => void handleBulkSetDailyFlag(flag, state)}
+          onBatchClearFlags={(opts) => void handleBulkClearFlags(opts)}
+          onBatchRefreshIcons={() => void handleBulkRefreshIcons()}
           onBatchEdit={() => setIsBatchEditOpen(true)}
-          onBatchDelete={() => {
-            if (selectedPwaIds.size > 0) setDeleteTargetIds(Array.from(selectedPwaIds));
-          }}
-          onBatchAssignGroup={(groupName) =>
-            void handleBatchGroup(Array.from(selectedPwaIds), groupName)
-          }
+          onBatchDelete={requestDeleteSelected}
+          onBatchAssignGroup={(grp) => void handleBulkAssignGroup(grp)}
           onBatchAssignFolder={(folderId) =>
-            void handleBatchFolder(Array.from(selectedPwaIds), folderId)
+            void handleMoveToFolder(Array.from(selectedPwaIds), folderId)
           }
-          onCreateAndAssignFolder={(folderName) => void handleCreateAndAssignFolder(folderName)}
-          onBatchSetProfile={(profileDirectory) =>
-            void handleBulkProfileChange(Array.from(selectedPwaIds), profileDirectory)
+          onCreateAndAssignFolder={(name) => void handleCreateAndAssignFolder(name)}
+          onBatchSetProfile={(prof) => void handleBulkProfileChange(prof)}
+          onBatchExtractUrls={() =>
+            extractPWAsToMarkdown(pwas, selectedPwaIds, chromeProfiles)
           }
-          onBatchExtractUrls={handleBatchExtractUrls}
           onStartWorkSession={() => void handleStartWorkSession(true)}
           existingGroups={groups}
           folders={folders}
@@ -1294,28 +1236,45 @@ export default function App() {
         {activeSession && activeSession.status === 'active' && (
           <FloatingWorkMenu
             session={activeSession}
-            currentPwa={pwas.find((p) => p.id === activeSession.items[activeSession.currentIndex]?.pwaId) || null}
+            currentPwa={
+              pwas.find((p) => p.id === activeSession.items[activeSession.currentIndex]?.pwaId) ||
+              null
+            }
             folders={folders}
             existingGroups={groups}
             availableProfiles={chromeProfiles}
             extensionConfig={extensionConfig}
             onNavigate={async (action) => {
+              if (action === 'list') {
+                await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/navigate`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ action: 'list' }),
+                });
+                openWorkSessionView(activeSession.id);
+                return;
+              }
               await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/navigate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action }),
               });
-              await refreshActiveSession();
               await loadData(true);
             }}
             onEndSession={async () => {
-              await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/end`, { method: 'POST' });
+              await fetch(`/api/work-sessions/${encodeURIComponent(activeSession.id)}/end`, {
+                method: 'POST',
+              });
               setActiveSession(null);
               await loadData(true);
             }}
             onPatchPwa={async (pwaId, patch) => {
-              await patchSinglePwa(pwaId, patch as Record<string, unknown>);
-              await refreshActiveSession();
+              await fetch(`/api/pwas/${encodeURIComponent(pwaId)}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(patch),
+              });
+              await loadData(true);
             }}
             onCreateFolder={async (name) => {
               const res = await fetch('/api/folders', {
@@ -1328,19 +1287,16 @@ export default function App() {
               return data.folder || null;
             }}
             onDeleteFolder={async (folderId) => {
-              await fetch(`/api/folders/${folderId}`, { method: 'DELETE' });
+              await fetch(`/api/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
               await loadData(true);
             }}
-            onUpdateExtensionConfig={async (patch) => {
-              const res = await fetch('/api/extension/config', {
+            onUpdateExtensionConfig={async (nextCfg) => {
+              setExtensionConfig(nextCfg);
+              await fetch('/api/extension/config', {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(patch),
+                body: JSON.stringify({ config: nextCfg }),
               });
-              if (res.ok) {
-                const data = await res.json();
-                if (data?.config) setExtensionConfig(data.config);
-              }
             }}
             onOpenExtensionControls={() => setIsExtensionModalOpen(true)}
           />
@@ -1372,7 +1328,7 @@ export default function App() {
             isOpen={Boolean(editingPwa)}
             onClose={() => setEditingPwa(null)}
             onSave={async (pwaData) => {
-              await fetch(`/api/pwas/${editingPwa.id}`, {
+              await fetch(`/api/pwas/${encodeURIComponent(editingPwa.id)}`, {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(pwaData),
@@ -1402,6 +1358,7 @@ export default function App() {
             }}
             onClearAll={async () => {
               await fetch('/api/pwas/clear', { method: 'POST' });
+              setIsBackupModalOpen(false);
               await loadData(true);
             }}
           />
@@ -1425,10 +1382,7 @@ export default function App() {
         {isExtensionModalOpen && (
           <ExtensionControlsModal
             isOpen={isExtensionModalOpen}
-            onClose={() => {
-              setIsExtensionModalOpen(false);
-              void loadData(true);
-            }}
+            onClose={() => setIsExtensionModalOpen(false)}
           />
         )}
 
@@ -1448,7 +1402,7 @@ export default function App() {
               await loadData(true);
             }}
             onRenameFolder={async (folderId, newName, newColor) => {
-              await fetch(`/api/folders/${folderId}`, {
+              await fetch(`/api/folders/${encodeURIComponent(folderId)}`, {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ name: newName, color: newColor }),
@@ -1456,20 +1410,9 @@ export default function App() {
               await loadData(true);
             }}
             onDeleteFolder={async (folderId) => {
-              await fetch(`/api/folders/${folderId}`, { method: 'DELETE' });
+              await fetch(`/api/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
               await loadData(true);
             }}
-          />
-        )}
-
-        {quickAssignFolderId && (
-          <QuickAssignFolderModal
-            isOpen={Boolean(quickAssignFolderId)}
-            onClose={() => setQuickAssignFolderId(null)}
-            targetFolder={folders.find((f) => f.id === quickAssignFolderId) || null}
-            allFolders={folders}
-            items={pwas}
-            onAssignPWAs={(pwaIds, targetFolderId) => void handleBatchFolder(pwaIds, targetFolderId)}
           />
         )}
 
@@ -1558,41 +1501,49 @@ export default function App() {
             discoveredProfiles={chromeProfiles}
             onClose={() => setHistoryPwa(null)}
             onSyncProfileHistory={async (item, profileOverride) => {
-              const prof = profileOverride || item.profileDirectory || '';
               const res = await fetch(
-                `/api/pwas/profile-history?pwaId=${encodeURIComponent(item.id)}&url=${encodeURIComponent(item.url)}&profileDirectory=${encodeURIComponent(prof)}`,
-                { cache: 'no-store' }
+                `/api/pwas/${encodeURIComponent(item.id)}/sync-history`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ profileOverride }),
+                }
               );
-              const data = res.ok ? await res.json() : null;
+              const data = await res.json().catch(() => ({}));
               await loadData(true);
               return {
                 historyFound: Boolean(data?.historyFound),
                 chromeVisitsCount: Number(data?.chromeVisitsCount || 0),
-                profileDirectory: data?.profileDirectory || prof || 'Default',
+                profileDirectory: data?.profileDirectory || profileOverride || item.profileDirectory || '',
                 reason: data?.reason || null,
               };
             }}
           />
         )}
 
-        <DeleteConfirmModal
-          isOpen={deleteTargetIds.length > 0 || Boolean(activeDedupePlan && activeDedupePlan.totalDuplicates > 0)}
-          mode={dedupeTargetIds !== null ? 'dedupe' : 'delete'}
-          itemsToDelete={
-            dedupeTargetIds !== null
-              ? activeDedupePlan?.duplicateItems || []
-              : pwas.filter((p) => deleteTargetIds.includes(p.id))
-          }
-          dedupeGroups={dedupePreviewGroups}
-          onConfirm={() => {
-            if (dedupeTargetIds !== null) void handleConfirmDedupe();
-            else void handleConfirmDelete();
-          }}
-          onClose={() => {
-            setDeleteTargetIds([]);
-            setDedupeTargetIds(null);
-          }}
-        />
+        {quickAssignFolder && (
+          <QuickAssignFolderModal
+            isOpen={Boolean(quickAssignFolder)}
+            onClose={() => setQuickAssignFolder(null)}
+            targetFolder={quickAssignFolder}
+            allFolders={folders}
+            items={pwas}
+            onAssignPWAs={(pwaIds, targetFolderId) =>
+              void handleMoveToFolder(pwaIds, targetFolderId)
+            }
+          />
+        )}
+
+        {deleteConfirmState && (
+          <DeleteConfirmModal
+            isOpen={Boolean(deleteConfirmState)}
+            itemsToDelete={deleteConfirmState.items}
+            mode={deleteConfirmState.mode}
+            dedupeGroups={deleteConfirmState.dedupeGroups}
+            onConfirm={() => void handleConfirmDeleteOrDedupe()}
+            onClose={() => setDeleteConfirmState(null)}
+          />
+        )}
       </div>
     </ErrorBoundary>
   );

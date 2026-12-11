@@ -10,8 +10,8 @@ importScripts('src/orientationCore.js');
   var STORAGE_HUB_ORIGIN_KEY = 'hubpwa_hub_origin_v1';
 
   var orientationMachine = new HubPWAOrientationCore.OrientationTabStateMachine();
-  var cachedHubOrigin = DEFAULT_HUB_ORIGINS[0];
-  var activeSessionBinding = null; // { sessionId, windowId, tabId, profileDirectory, pendingNav: { pwaId, index, url, requestedAt } | null }
+  var cachedHubOrigin = null;
+  var activeSessionBinding = null; // { sessionId, windowId, tabId, profileDirectory, sessionSnapshot, pendingNav: { pwaId, index, url, requestedAt } | null }
 
   function normalizeOrigin(origin) {
     if (!origin || typeof origin !== 'string') return '';
@@ -34,12 +34,28 @@ importScripts('src/orientationCore.js');
     });
   }
 
+  function fetchWithTimeout(url, opts, timeoutMs) {
+    var ms = timeoutMs || 4000;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      return fetch(url, Object.assign({}, opts || {}, { signal: AbortSignal.timeout(ms) }));
+    }
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () {
+      ctrl.abort();
+    }, ms);
+    return fetch(url, Object.assign({}, opts || {}, { signal: ctrl.signal })).finally(function () {
+      clearTimeout(timer);
+    });
+  }
+
   async function resolveHubOrigin() {
     if (cachedHubOrigin) {
       try {
-        var quick = await fetch(cachedHubOrigin + '/api/extension/status', { cache: 'no-store' });
+        var quick = await fetchWithTimeout(cachedHubOrigin + '/api/extension/status', { cache: 'no-store' }, 350);
         if (quick.ok) return cachedHubOrigin;
-      } catch (_e) {}
+      } catch (_e) {
+        cachedHubOrigin = null;
+      }
     }
 
     var saved = await storageGet([STORAGE_HUB_ORIGIN_KEY]);
@@ -56,7 +72,7 @@ importScripts('src/orientationCore.js');
     for (var j = 0; j < candidates.length; j++) {
       var origin = candidates[j];
       try {
-        var res = await fetch(origin + '/api/extension/status', { cache: 'no-store' });
+        var res = await fetchWithTimeout(origin + '/api/extension/status', { cache: 'no-store' }, 350);
         if (res.ok) {
           cachedHubOrigin = origin;
           await storageSet({ [STORAGE_HUB_ORIGIN_KEY]: origin });
@@ -64,7 +80,7 @@ importScripts('src/orientationCore.js');
         }
       } catch (_err) {}
     }
-    return cachedHubOrigin || DEFAULT_HUB_ORIGINS[0];
+    return saved[STORAGE_HUB_ORIGIN_KEY] ? normalizeOrigin(saved[STORAGE_HUB_ORIGIN_KEY]) : DEFAULT_HUB_ORIGINS[0];
   }
 
   async function hubFetch(path, options) {
@@ -75,7 +91,7 @@ importScripts('src/orientationCore.js');
       },
       options || {}
     );
-    var res = await fetch(origin + path, opts);
+    var res = await fetchWithTimeout(origin + path, opts, 4500);
     var text = await res.text();
     var data = null;
     try {
@@ -278,6 +294,7 @@ importScripts('src/orientationCore.js');
     var nextBinding = Object.assign({}, binding || {}, {
       sessionId: session.id,
       profileDirectory: session.profileDirectory,
+      sessionSnapshot: session,
       pendingNav:
         action === 'list'
           ? null
@@ -294,11 +311,11 @@ importScripts('src/orientationCore.js');
 
     if (tabId) {
       try {
+        await saveBinding(nextBinding);
         await chrome.tabs.update(tabId, { url: targetUrl, active: true });
         if (windowId) {
-          await chrome.windows.update(windowId, { focused: true }).catch(function () {});
+          chrome.windows.update(windowId, { focused: true }).catch(function () {});
         }
-        await saveBinding(nextBinding);
         return res;
       } catch (_err) {
         tabId = null;
@@ -318,6 +335,61 @@ importScripts('src/orientationCore.js');
     }
     await saveBinding(nextBinding);
     return res;
+  }
+
+  async function navigateTabDirectlyToUrl(msg, sender) {
+    var binding = await loadSavedBinding();
+    var tabId = (sender && sender.tab && sender.tab.id) || (binding && binding.tabId) || null;
+    var windowId = (sender && sender.tab && sender.tab.windowId) || (binding && binding.windowId) || null;
+    var isList = msg.action === 'list';
+
+    var nextBinding = Object.assign({}, binding || {}, {
+      sessionId: msg.sessionId || (binding && binding.sessionId) || null,
+      windowId: windowId,
+      tabId: tabId,
+      profileDirectory: msg.profileDirectory || (binding && binding.profileDirectory) || 'Default',
+      sessionSnapshot: msg.session || (binding && binding.sessionSnapshot) || null,
+      pendingNav:
+        isList || !msg.pwaId
+          ? null
+          : {
+              pwaId: msg.pwaId,
+              index: typeof msg.index === 'number' ? msg.index : 0,
+              url: msg.url,
+              requestedAt: Date.now(),
+            },
+    });
+
+    if (tabId) {
+      try {
+        await saveBinding(nextBinding);
+        await chrome.tabs.update(tabId, { url: msg.url, active: true });
+        if (windowId) {
+          chrome.windows.update(windowId, { focused: true }).catch(function () {});
+        }
+        return { ok: true, handled: true, tabId: tabId, windowId: windowId };
+      } catch (_err) {
+        tabId = null;
+      }
+    }
+
+    var createdWin = await chrome.windows.create({
+      url: msg.url,
+      focused: true,
+      width: 1120,
+      height: 840,
+    });
+    if (createdWin && createdWin.tabs && createdWin.tabs[0]) {
+      nextBinding.windowId = createdWin.id;
+      nextBinding.tabId = createdWin.tabs[0].id;
+    }
+    await saveBinding(nextBinding);
+    return {
+      ok: true,
+      handled: true,
+      tabId: nextBinding.tabId,
+      windowId: nextBinding.windowId,
+    };
   }
 
   async function endBoundSession(sessionId) {
@@ -458,16 +530,18 @@ importScripts('src/orientationCore.js');
 
         if (msg.type === 'HUBPWA_BIND_WORK_TAB') {
           var sessionId = msg.sessionId;
-          var nextBinding = {
+          var prevBinding = await loadSavedBinding();
+          var nextBinding = Object.assign({}, prevBinding || {}, {
             sessionId: sessionId,
-            windowId: sender && sender.tab ? sender.tab.windowId : null,
-            tabId: tabId || null,
-            profileDirectory: msg.profileDirectory || 'Default',
+            windowId: sender && sender.tab ? sender.tab.windowId : (prevBinding && prevBinding.windowId) || null,
+            tabId: tabId || (prevBinding && prevBinding.tabId) || null,
+            profileDirectory: msg.profileDirectory || (prevBinding && prevBinding.profileDirectory) || 'Default',
+            sessionSnapshot: msg.session || (prevBinding && prevBinding.sessionSnapshot) || null,
             pendingNav: null,
-          };
+          });
           await saveBinding(nextBinding);
           if (sessionId) {
-            await hubFetch('/api/work-sessions/' + encodeURIComponent(sessionId) + '/bind-window', {
+            hubFetch('/api/work-sessions/' + encodeURIComponent(sessionId) + '/bind-window', {
               method: 'POST',
               body: JSON.stringify({
                 windowId: nextBinding.windowId,
@@ -476,6 +550,12 @@ importScripts('src/orientationCore.js');
             }).catch(function () {});
           }
           sendResponse({ ok: true, binding: nextBinding });
+          return;
+        }
+
+        if (msg.type === 'HUBPWA_NAVIGATE_TAB_TO_URL' && msg.url) {
+          var directRes = await navigateTabDirectlyToUrl(msg, sender);
+          sendResponse(directRes);
           return;
         }
 
@@ -495,17 +575,26 @@ importScripts('src/orientationCore.js');
         }
 
         if (msg.type === 'HUBPWA_GET_BOOTSTRAP') {
-          var config = await syncExtensionConfigWithHub();
+          var config = await migrateLegacyStorageIfNeeded();
           var binding = await loadSavedBinding();
-          var session = null;
+          var session = (binding && binding.sessionSnapshot && binding.sessionSnapshot.status === 'active')
+            ? binding.sessionSnapshot
+            : null;
           if (binding && binding.sessionId && (!tabId || !binding.tabId || binding.tabId === tabId)) {
             try {
               var sRes = await hubFetch('/api/work-sessions/' + encodeURIComponent(binding.sessionId));
-              if (sRes && sRes.session && sRes.session.status === 'active') {
-                session = sRes.session;
+              if (sRes && sRes.session) {
+                if (sRes.session.status === 'active') {
+                  session = sRes.session;
+                  binding.sessionSnapshot = sRes.session;
+                  saveBinding(binding).catch(function () {});
+                } else {
+                  session = null;
+                }
               }
             } catch (_err) {}
           }
+          syncExtensionConfigWithHub().catch(function () {});
           var tabEval = tabId
             ? orientationMachine.evaluateNavigation(tabId, {
                 url: msg.url || (sender.tab && sender.tab.url) || '',
@@ -520,7 +609,7 @@ importScripts('src/orientationCore.js');
 
           sendResponse({
             ok: true,
-            hubOrigin: await resolveHubOrigin(),
+            hubOrigin: cachedHubOrigin || DEFAULT_HUB_ORIGINS[0],
             config: config,
             binding: binding,
             session: session,

@@ -4,23 +4,35 @@
 
   // Skip duplicating UI inside the HubPWA web app itself (which renders the full React WorkPage & FloatingWorkMenu)
   var isHubAppPage =
-    (location.hostname === '127.0.0.1' || location.hostname === 'localhost') &&
-    Boolean(document.getElementById('root'));
+    Boolean(document.getElementById('root')) &&
+    (location.hostname === '127.0.0.1' ||
+      location.hostname === 'localhost' ||
+      Boolean(document.querySelector('[data-testid="control-toolbar"], [data-testid="work-session-page"]')));
 
   if (isHubAppPage) {
     // Bridge HubPWA window <-> extension background service worker
     try {
-      chrome.runtime.sendMessage({
-        type: 'HUBPWA_REGISTER_ORIGIN',
-        origin: location.origin,
-      });
+      chrome.runtime.sendMessage(
+        {
+          type: 'HUBPWA_REGISTER_ORIGIN',
+          origin: location.origin,
+        },
+        function () {
+          void chrome.runtime.lastError;
+        }
+      );
       var params = new URLSearchParams(location.search);
       var wsId = params.get('workSession');
       if (wsId) {
-        chrome.runtime.sendMessage({
-          type: 'HUBPWA_BIND_WORK_TAB',
-          sessionId: wsId,
-        });
+        chrome.runtime.sendMessage(
+          {
+            type: 'HUBPWA_BIND_WORK_TAB',
+            sessionId: wsId,
+          },
+          function () {
+            void chrome.runtime.lastError;
+          }
+        );
       }
     } catch (_e) {}
 
@@ -29,16 +41,26 @@
       var msg = event.data;
       try {
         chrome.runtime.sendMessage(msg.payload, function (resp) {
+          var err = chrome.runtime.lastError;
           window.postMessage(
             {
               source: 'hubpwa-extension',
               requestId: msg.requestId,
-              response: resp || null,
+              response: err ? { ok: false, error: err.message } : resp || null,
             },
             '*'
           );
         });
-      } catch (_err) {}
+      } catch (err) {
+        window.postMessage(
+          {
+            source: 'hubpwa-extension',
+            requestId: msg.requestId,
+            response: { ok: false, error: err && err.message ? err.message : 'Extension context invalidated' },
+          },
+          '*'
+        );
+      }
     });
     return;
   }
@@ -322,10 +344,15 @@
     });
   }
 
+  var lastContextSignature = '';
+
   function reportProviderContext() {
     var iframes = Array.prototype.map.call(document.querySelectorAll('iframe'), function (f) {
       return f.getAttribute('src') || '';
     });
+    var sig = location.href + '::' + document.title + '::' + iframes.join('|');
+    if (sig === lastContextSignature) return;
+    lastContextSignature = sig;
     sendBg({
       type: 'HUBPWA_PG_SCAN',
       url: location.href,
@@ -571,9 +598,19 @@
           state.menuExpanded = false;
           renderUI();
         } else if (act === 'prev' && state.session) {
-          sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'prev' });
+          sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'prev' }).then(function (r) {
+            if (r && r.data && r.data.session) {
+              state.session = r.data.session;
+              renderUI();
+            }
+          });
         } else if (act === 'next' && state.session) {
-          sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'next' });
+          sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'next' }).then(function (r) {
+            if (r && r.data && r.data.session) {
+              state.session = r.data.session;
+              renderUI();
+            }
+          });
         } else if (act === 'list' && state.session) {
           sendBg({ type: 'HUBPWA_NAVIGATE_SESSION', sessionId: state.session.id, action: 'list' });
         } else if (act === 'end' && state.session) {

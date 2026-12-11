@@ -18,12 +18,13 @@ import {
 import { ExtensionConfig, PWAFolder, PWAItem, WorkSession } from '../types/pwa';
 import {
   ChromeProfileOption,
-  formatAccessDateTime,
+  formatAccessLogDash,
   formatChromeProfileDisplay,
   getCleanDomain,
   getTodayString,
   isAccessedToday,
 } from '../utils/pwaLogic';
+import { normalizeLaunchUrl } from '../utils/launchConfig';
 import { createDefaultExtensionConfig } from '../utils/extensionConfigLogic';
 import { getTemperatureDisplay, getWorkSessionProgress } from '../utils/workSessionLogic';
 import { PWAIcon } from './PWAIcon';
@@ -58,6 +59,48 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
   const [navNotice, setNavNotice] = useState<string | null>(null);
   const [openHeaderMenu, setOpenHeaderMenu] = useState<'nav' | 'options' | null>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
+
+  const sendToExtension = useCallback(
+    (payload: Record<string, unknown>, timeoutMs = 80): Promise<{ ok?: boolean; handled?: boolean; error?: string } | null> => {
+      return new Promise((resolve) => {
+        const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        let done = false;
+        const timer = window.setTimeout(() => {
+          if (done) return;
+          done = true;
+          window.removeEventListener('message', onMsg);
+          resolve(null);
+        }, timeoutMs);
+
+        const onMsg = (event: MessageEvent) => {
+          if (
+            event.source !== window ||
+            !event.data ||
+            event.data.source !== 'hubpwa-extension' ||
+            event.data.requestId !== requestId
+          ) {
+            return;
+          }
+          if (done) return;
+          done = true;
+          window.clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          resolve((event.data.response as { ok?: boolean; handled?: boolean; error?: string } | null) || null);
+        };
+
+        window.addEventListener('message', onMsg);
+        window.postMessage(
+          {
+            source: 'hubpwa-app',
+            requestId,
+            payload,
+          },
+          '*'
+        );
+      });
+    },
+    []
+  );
 
   useEffect(() => {
     if (!openHeaderMenu) return;
@@ -107,18 +150,60 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
     void loadSessionAndConfig();
   }, [loadSessionAndConfig]);
 
+  useEffect(() => {
+    if (!session?.id) return;
+    window.postMessage(
+      {
+        source: 'hubpwa-app',
+        payload: {
+          type: 'HUBPWA_REGISTER_ORIGIN',
+          origin: window.location.origin,
+        },
+      },
+      '*'
+    );
+    window.postMessage(
+      {
+        source: 'hubpwa-app',
+        payload: {
+          type: 'HUBPWA_BIND_WORK_TAB',
+          sessionId: session.id,
+          profileDirectory: session.profileDirectory,
+          session,
+        },
+      },
+      '*'
+    );
+  }, [session?.id, session?.profileDirectory]);
+
   // Listen to SSE live sync updates from extension, Hub, or another window
   useEffect(() => {
     const es = new EventSource('/api/events');
-    const handleEvent = () => {
+    const handleWorkSessionEvent = () => {
       void loadSessionAndConfig();
-      void onRefreshState();
     };
-    es.addEventListener('work_session_updated', handleEvent);
-    es.addEventListener('pwa_updated', handleEvent);
-    es.addEventListener('folders_updated', handleEvent);
-    es.addEventListener('extension_config_updated', handleEvent);
+    const handleHubDataEvent = () => {
+      void onRefreshState();
+      void loadSessionAndConfig();
+    };
+    const sessionEvents = ['work_session_updated', 'extension_config_updated'];
+    const hubEvents = [
+      'pwa_updated',
+      'pwa_launched',
+      'pwa_cloned',
+      'pwa_deleted',
+      'pwas_batch_status_updated',
+      'pwas_marked_all_today',
+      'pwas_reset_today',
+      'pwas_batch_updated',
+      'state_updated',
+      'folders_updated',
+    ];
+    sessionEvents.forEach((ev) => es.addEventListener(ev, handleWorkSessionEvent));
+    hubEvents.forEach((ev) => es.addEventListener(ev, handleHubDataEvent));
     return () => {
+      sessionEvents.forEach((ev) => es.removeEventListener(ev, handleWorkSessionEvent));
+      hubEvents.forEach((ev) => es.removeEventListener(ev, handleHubDataEvent));
       es.close();
     };
   }, [loadSessionAndConfig, onRefreshState]);
@@ -159,30 +244,64 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
     async (action: 'start' | 'next' | 'prev' | 'jump' | 'list', index?: number) => {
       if (!session || session.status === 'ended') return;
       setOpenHeaderMenu(null);
-      window.postMessage(
-        {
-          source: 'hubpwa-app',
-          payload: {
-            type: 'HUBPWA_NAVIGATE_SESSION',
-            sessionId: session.id,
-            action,
-            index,
-          },
-        },
-        '*'
-      );
 
       const res = await fetch(`/api/work-sessions/${encodeURIComponent(session.id)}/navigate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, index }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.session) setSession(data.session);
+      if (!res.ok) return;
+
+      const data = await res.json();
+      const nextSession: WorkSession | undefined = data?.session;
+      const targetItem = data?.targetItem as WorkSession['items'][number] | null | undefined;
+      if (nextSession) {
+        setSession(nextSession);
       }
+
+      if (action === 'list' || !nextSession || !targetItem?.url) {
+        return;
+      }
+
+      const rawUrl = itemsMap.get(targetItem.pwaId)?.url || targetItem.url;
+      const targetUrl = normalizeLaunchUrl(rawUrl) || rawUrl;
+      if (!targetUrl) return;
+
+      // Fast-path: let the MV3 extension navigate this exact tab while preserving in-page menu & webNavigation tracking
+      const extRes = await sendToExtension(
+        {
+          type: 'HUBPWA_NAVIGATE_TAB_TO_URL',
+          sessionId: nextSession.id,
+          pwaId: targetItem.pwaId,
+          index: nextSession.currentIndex,
+          url: targetUrl,
+          action,
+          profileDirectory: nextSession.profileDirectory,
+          session: nextSession,
+        },
+        80
+      );
+
+      if (extRes && extRes.ok && extRes.handled) {
+        return;
+      }
+
+      // Self-sufficient fallback: record access with keepalive and navigate the current tab immediately
+      void fetch(`/api/work-sessions/${encodeURIComponent(nextSession.id)}/record-navigation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        body: JSON.stringify({
+          pwaId: targetItem.pwaId,
+          index: nextSession.currentIndex,
+          ok: true,
+          finalUrl: targetUrl,
+        }),
+      }).catch(() => {});
+
+      window.location.assign(targetUrl);
     },
-    [session]
+    [session, itemsMap, sendToExtension]
   );
 
   const handleRecordEffectiveNavigation = useCallback(
@@ -236,9 +355,10 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
     if (res.ok) {
       const data = await res.json();
       if (data?.session) setSession(data.session);
+      await onRefreshState();
       setNavNotice('Sessão encerrada. Página atual mantida aberta.');
     }
-  }, [session]);
+  }, [session, onRefreshState]);
 
   const handlePatchPwa = useCallback(
     async (pwaId: string, patch: Record<string, unknown>) => {
@@ -501,21 +621,7 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
                       type="button"
                       data-testid="work-session-open-same-tab-btn"
                       onClick={() => {
-                        setOpenHeaderMenu(null);
-                        window.postMessage(
-                          {
-                            source: 'hubpwa-app',
-                            payload: {
-                              type: 'HUBPWA_SET_PENDING_NAV',
-                              sessionId: session.id,
-                              pwaId: activeSessionItem.pwaId,
-                              index: session.currentIndex,
-                              url: currentPwa?.url || activeSessionItem.url,
-                            },
-                          },
-                          '*'
-                        );
-                        window.location.assign(currentPwa?.url || activeSessionItem.url);
+                        void handleNavigate('jump', session.currentIndex);
                       }}
                       className="w-full px-3 py-2 text-left flex items-center gap-2 text-emerald-300 hover:bg-white/[0.06] font-medium cursor-pointer"
                     >
@@ -586,7 +692,13 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
                 entry.status === 'accessed' ||
                 Boolean(live && isAccessedToday(live.lastAccessedDate, todayStr));
               const tempBadge = getTemperatureDisplay(live?.temperature);
-              const lastAccess = live ? formatAccessDateTime(live.lastAccessedDate).fullStr : 'Sem registro';
+              const effectiveLastAccessed =
+                live?.lastAccessedDate !== undefined
+                  ? live.lastAccessedDate
+                  : entry.status === 'accessed'
+                  ? entry.lastVisitedAt || null
+                  : null;
+              const lastAccess = formatAccessLogDash(effectiveLastAccessed);
 
               return (
                 <div
@@ -672,37 +784,94 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
         ) : (
           <section data-testid="work-session-active-view">
             {activeSessionItem && (
-              <div className="p-4 rounded-xl bg-[#14151a] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <PWAIcon
-                    icon={currentPwa?.icon || activeSessionItem.icon}
-                    name={currentPwa?.name || activeSessionItem.name}
-                    url={currentPwa?.url || activeSessionItem.url}
-                    size="lg"
-                  />
-                  <div className="min-w-0">
-                    <h2 className="text-base font-bold text-white truncate">
-                      {currentPwa?.name || activeSessionItem.name}
-                    </h2>
-                    <p className="text-xs text-neutral-400 font-mono truncate">
-                      {currentPwa?.url || activeSessionItem.url}
-                    </p>
+              <div className="p-4 rounded-xl bg-[#14151a] border border-white/[0.08] space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <PWAIcon
+                      icon={currentPwa?.icon || activeSessionItem.icon}
+                      name={currentPwa?.name || activeSessionItem.name}
+                      url={currentPwa?.url || activeSessionItem.url}
+                      size="lg"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="text-base font-bold text-white truncate">
+                        {currentPwa?.name || activeSessionItem.name}
+                      </h2>
+                      <p className="text-xs text-neutral-400 font-mono truncate">
+                        {currentPwa?.url || activeSessionItem.url}
+                      </p>
+                      <p className="text-[11px] text-neutral-500 mt-0.5">
+                        Último: {formatAccessLogDash(currentPwa?.lastAccessedDate ?? activeSessionItem.lastVisitedAt)}
+                      </p>
+                    </div>
                   </div>
+
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold ${
+                      activeSessionItem.status === 'accessed' ||
+                      Boolean(currentPwa && isAccessedToday(currentPwa.lastAccessedDate, todayStr))
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-rose-500/15 text-rose-300'
+                    }`}
+                  >
+                    {activeSessionItem.status === 'accessed' ||
+                    Boolean(currentPwa && isAccessedToday(currentPwa.lastAccessedDate, todayStr))
+                      ? 'Acessada hoje'
+                      : 'Pendente'}
+                  </span>
                 </div>
 
-                <span
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold ${
-                    activeSessionItem.status === 'accessed' ||
-                    Boolean(currentPwa && isAccessedToday(currentPwa.lastAccessedDate, todayStr))
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-rose-500/15 text-rose-300'
-                  }`}
-                >
-                  {activeSessionItem.status === 'accessed' ||
-                  Boolean(currentPwa && isAccessedToday(currentPwa.lastAccessedDate, todayStr))
-                    ? 'Acessada hoje'
-                    : 'Pendente'}
-                </span>
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.06]">
+                  <button
+                    type="button"
+                    disabled={session.status === 'ended'}
+                    onClick={() => void handleNavigate('prev')}
+                    className="h-8 px-3 rounded-md bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 text-neutral-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Anterior</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={session.status === 'ended'}
+                    onClick={() => void handleNavigate('jump', session.currentIndex)}
+                    className="h-8 px-3.5 rounded-md bg-emerald-400 hover:bg-emerald-300 disabled:opacity-40 text-neutral-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Abrir URL nesta aba</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={session.status === 'ended'}
+                    onClick={() => void handleNavigate('next')}
+                    className="h-8 px-3 rounded-md bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 text-neutral-100 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <span>Próximo</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={session.status === 'ended'}
+                    onClick={() => void handleNavigate('list')}
+                    className="h-8 px-3 rounded-md bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 disabled:opacity-40 text-sky-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ml-auto"
+                  >
+                    <List className="w-3.5 h-3.5" />
+                    <span>Retornar à listagem</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={session.status === 'ended'}
+                    onClick={() => void handleEndSession()}
+                    className="h-8 px-3 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 disabled:opacity-40 text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <PowerOff className="w-3.5 h-3.5" />
+                    <span>Encerrar</span>
+                  </button>
+                </div>
               </div>
             )}
           </section>

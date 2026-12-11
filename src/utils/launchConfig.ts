@@ -546,9 +546,7 @@ export function buildWorkSessionChromeCommands(options: WorkSessionChromeLaunchO
   const cleanProfile = (profileDirectory || '').trim();
   const profileArg = cleanProfile ? `--profile-directory="${cleanProfile}"` : '';
   const cleanExtDir = (extensionDir || '').trim();
-  const extArg = cleanExtDir
-    ? `--load-extension="${cleanExtDir}" --disable-extensions-except="${cleanExtDir}"`
-    : '';
+  const extArg = cleanExtDir ? `--load-extension="${cleanExtDir}"` : '';
   const sizeArg = `--window-size=${width},${height}`;
 
   const candidates: string[] = [];
