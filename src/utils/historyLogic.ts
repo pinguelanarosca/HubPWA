@@ -1,5 +1,5 @@
-import { AccessHistoryEntry, PWAItem } from '../types/pwa';
-import { formatAccessDateTime, getCleanDomain, getTodayString, normalizeChromeProfileInput } from './pwaLogic';
+import type { AccessHistoryEntry, PWAItem } from '../types/pwa.ts';
+import { formatAccessDateTime, getCleanDomain, getTodayString, normalizeChromeProfileInput } from './pwaLogic.ts';
 
 const CHROME_EPOCH_OFFSET_MS = 11644473600000;
 

@@ -1,5 +1,5 @@
-import { PWAItem, PWATemperature, WorkSession, WorkSessionItem } from '../types/pwa';
-import { extractChromeProfileDirectory, normalizeChromeProfileInput } from './pwaLogic';
+import type { PWAItem, PWATemperature, WorkSession, WorkSessionItem } from '../types/pwa.ts';
+import { extractChromeProfileDirectory, normalizeChromeProfileInput } from './pwaLogic.ts';
 
 export interface SingleProfileValidationResult {
   valid: boolean;

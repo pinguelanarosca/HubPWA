@@ -1,5 +1,5 @@
-import { ParsedDesktopApp } from './desktopParser';
-import { getCleanDomain, normalizeSearchText, toCompactAlphaNumeric, isAndroidOrRedroidApp } from './pwaLogic';
+import type { ParsedDesktopApp } from './desktopParser.ts';
+import { getCleanDomain, normalizeSearchText, toCompactAlphaNumeric, isAndroidOrRedroidApp } from './pwaLogic.ts';
 
 export interface DeduplicationStats {
   totalRawFound: number;

@@ -1,6 +1,6 @@
-import { PWAItem } from '../types/pwa';
+import type { PWAItem } from '../types/pwa.ts';
 import {
-  ChromeProfileOption,
+  type ChromeProfileOption,
   batchSetStatus,
   extractExplicitProfileSuffixKey,
   formatAccessLogDash,
@@ -12,7 +12,7 @@ import {
   normalizeChromeProfileInput,
   sanitizeLauncherMetadataForProfile,
   stripProfileSuffixFromName,
-} from './pwaLogic';
+} from './pwaLogic.ts';
 
 export interface MarkdownExportOptions {
   now?: Date;

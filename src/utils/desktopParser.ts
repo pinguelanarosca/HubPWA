@@ -1,5 +1,5 @@
-import { PWAItem, ParsedDesktopApp } from '../types/pwa';
-import { resolveFaviconAtInsertion, isAndroidOrRedroidApp, isChromeShortcutLocalCandidate } from './pwaLogic';
+import type { PWAItem, ParsedDesktopApp } from '../types/pwa.ts';
+import { resolveFaviconAtInsertion, isAndroidOrRedroidApp, isChromeShortcutLocalCandidate } from './pwaLogic.ts';
 
 export type { ParsedDesktopApp };
 

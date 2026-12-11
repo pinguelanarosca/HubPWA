@@ -1,5 +1,5 @@
-import { PWAFolder, PWAItem } from '../types/pwa';
-import { isAccessedToday, getTodayString } from './pwaLogic';
+import type { PWAFolder, PWAItem } from '../types/pwa.ts';
+import { isAccessedToday, getTodayString } from './pwaLogic.ts';
 
 export const FOLDERS_STORAGE_KEY = 'chrome_pwa_hub_folders_v1';
 

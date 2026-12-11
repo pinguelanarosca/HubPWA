@@ -188,7 +188,7 @@ export const BatchActionsBar: React.FC<BatchActionsBarProps> = ({
             title="Abrir Página de Trabalho e iniciar navegação sequencial no perfil selecionado"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
-            <span>Navegar ({selectedCount})</span>
+            <span>Iniciar sessão de trabalho ({selectedCount})</span>
           </button>
         )}
 

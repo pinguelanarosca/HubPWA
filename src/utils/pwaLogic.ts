@@ -1,5 +1,5 @@
-import { AccessHistoryEntry, AccessTimeWindowFilter, DailyFlagKey, DailyFlagState, FlagFilterKey, PWAFlags, PWAItem, PWAStats, SortOption, StatusFilter } from '../types/pwa';
-import { matchesAccessTimeWindow } from './historyLogic';
+import type { AccessHistoryEntry, AccessTimeWindowFilter, DailyFlagKey, DailyFlagState, FlagFilterKey, PWAFlags, PWAItem, PWAStats, SortOption, StatusFilter } from '../types/pwa.ts';
+import { matchesAccessTimeWindow } from './historyLogic.ts';
 
 /**
  * Returns the date in YYYY-MM-DD format in the user's local timezone

@@ -1,4 +1,4 @@
-import { AntiPopupDomainRule, ExtensionConfig, OrientationMode } from '../types/pwa';
+import type { AntiPopupDomainRule, ExtensionConfig, OrientationMode } from '../types/pwa.ts';
 
 export function createDefaultExtensionConfig(now: Date = new Date()): ExtensionConfig {
   return {

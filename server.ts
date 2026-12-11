@@ -3,16 +3,19 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { parseGitHubCommitResponse, isUpdateAvailable } from './src/utils/githubUpdater.js';
-import { copyUpdateDirectory, findExtractedRepoDirectory } from './src/utils/githubUpdaterFs.js';
+import { parseGitHubCommitResponse, isUpdateAvailable } from './src/utils/githubUpdater.ts';
+import { copyUpdateDirectory, findExtractedRepoDirectory } from './src/utils/githubUpdaterFs.ts';
 
 import os from 'os';
 import crypto from 'crypto';
 import { promisify } from 'util';
 import { spawn, exec, execFile, execSync } from 'child_process';
-import { parseDesktopFile, ParsedDesktopApp, convertParsedToPWAs } from './src/utils/desktopParser.js';
-import { deduplicateDesktopApps, DeduplicationResult, normalizeAppUrl } from './src/utils/desktopDeduplicator.js';
+import { parseDesktopFile, type ParsedDesktopApp, convertParsedToPWAs } from './src/utils/desktopParser.ts';
+import { deduplicateDesktopApps, type DeduplicationResult, normalizeAppUrl } from './src/utils/desktopDeduplicator.ts';
 import {
+  appendCacheBuster,
+  batchClearFlags,
+  batchSetDailyFlag,
   extractChromeProfileDirectory,
   extractHtmlIconCandidates,
   getCleanDomain,
@@ -24,22 +27,24 @@ import {
   normalizeChromeProfileInput,
   sanitizeLauncherMetadataForProfile,
   toggleAccessedToday,
-} from './src/utils/pwaLogic.js';
+} from './src/utils/pwaLogic.ts';
 import type {
   AccessHistoryEntry,
+  DailyFlagKey,
+  DailyFlagState,
   ExtensionConfig,
   PWAItem,
   PWATemperature,
   WorkSession,
-} from './src/types/pwa.js';
+} from './src/types/pwa.ts';
 import {
   chromeWebkitTimeToLocalIso,
   collapseRapidChromeVisits,
   matchesVisitUrlForPWA,
   mergeAccessHistoryRecords,
   resolveHistoryProfileDirectory,
-} from './src/utils/historyLogic.js';
-import { getAutostartStatus, enableAutostartOnUbuntu, disableAutostartOnUbuntu } from './scripts/setup-autostart.js';
+} from './src/utils/historyLogic.ts';
+import { getAutostartStatus, enableAutostartOnUbuntu, disableAutostartOnUbuntu } from './scripts/setup-autostart.ts';
 import {
   PWA_WINDOW_WIDTH,
   PWA_WINDOW_HEIGHT,
@@ -52,7 +57,7 @@ import {
   normalizeLaunchUrl,
   shouldUseWaylandCloneBridge,
   resolveServerPort,
-} from './src/utils/launchConfig.js';
+} from './src/utils/launchConfig.ts';
 import {
   createWorkSessionState,
   endWorkSessionState,
@@ -60,11 +65,11 @@ import {
   recordWorkSessionNavigation,
   syncItemEditsIntoSession,
   validateSessionSingleProfile,
-} from './src/utils/workSessionLogic.js';
+} from './src/utils/workSessionLogic.ts';
 import {
   createDefaultExtensionConfig,
   migrateExtensionConfig,
-} from './src/utils/extensionConfigLogic.js';
+} from './src/utils/extensionConfigLogic.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -123,6 +128,8 @@ interface ServerDb {
   version: number;
   pwas: Record<string, ServerPWAState>;
   folders: ServerPWAFolder[];
+  groups?: string[];
+  groupColors?: Record<string, string>;
   deletedIds: string[];
   workSessions?: Record<string, WorkSession>;
   extensionConfig?: ExtensionConfig;
@@ -150,6 +157,9 @@ function loadServerDb(): ServerDb {
           version: data.version || 1,
           pwas: cleanPwas,
           folders: Array.isArray(data.folders) ? data.folders : [],
+          groups: Array.isArray(data.groups) ? data.groups : [],
+          groupColors:
+            data.groupColors && typeof data.groupColors === 'object' ? data.groupColors : {},
           deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
           workSessions:
             data.workSessions && typeof data.workSessions === 'object' ? data.workSessions : {},
@@ -166,6 +176,8 @@ function loadServerDb(): ServerDb {
     version: 1,
     pwas: {},
     folders: [],
+    groups: [],
+    groupColors: {},
     deletedIds: [],
     workSessions: {},
     extensionConfig: createDefaultExtensionConfig(),
@@ -177,6 +189,8 @@ function getDb(): ServerDb {
     inMemoryDb = loadServerDb();
   }
   if (!inMemoryDb.workSessions) inMemoryDb.workSessions = {};
+  if (!inMemoryDb.groups) inMemoryDb.groups = [];
+  if (!inMemoryDb.groupColors) inMemoryDb.groupColors = {};
   if (!inMemoryDb.extensionConfig) inMemoryDb.extensionConfig = createDefaultExtensionConfig();
   return inMemoryDb;
 }
@@ -1192,106 +1206,151 @@ app.get('/api/launch-capability.js', (_req, res) => {
   return res.send(`window.__HUB_CAN_LAUNCH_NATIVE__ = ${canLaunchNative ? 'true' : 'false'};\n`);
 });
 
+function buildUnifiedHubSnapshot(db: ServerDb) {
+  const activeMap = new Map<string, any>();
+
+  // 1. First add scanned desktop PWAs from disk
+  const { items: consolidatedApps } = scanLocalPWAsWithStats();
+  const pwaItems = convertParsedToPWAs(consolidatedApps);
+  pwaItems
+    .filter((pwa) => !db.deletedIds.includes(pwa.id) && !isAndroidOrRedroidApp(pwa))
+    .forEach((pwa) => {
+      const stored = findStoredState(pwa, db);
+      if (stored) {
+        const workingIcon = isPreservableIconUrl(stored.icon) ? stored.icon : pwa.icon;
+        const mergedProfile =
+          stored.profileDirectory !== undefined ? stored.profileDirectory : pwa.profileDirectory;
+        activeMap.set(pwa.id, {
+          ...pwa,
+          name: stored.name || pwa.name,
+          category: stored.category || pwa.category,
+          group: stored.group || stored.category || pwa.category,
+          folderId: stored.folderId !== undefined ? stored.folderId : pwa.folderId,
+          icon: workingIcon || pwa.icon,
+          profileDirectory: mergedProfile,
+          aliases: Array.isArray(stored.aliases) ? stored.aliases : pwa.aliases,
+          ...(stored.flags ? { flags: stored.flags } : {}),
+          ...(stored.clonedFromId ? { clonedFromId: stored.clonedFromId } : {}),
+          notes: stored.notes !== undefined ? stored.notes : pwa.notes,
+          rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
+          pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
+          temperature: stored.temperature !== undefined ? stored.temperature : (pwa.temperature ?? null),
+          lastAccessedDate:
+            stored.lastAccessedDate !== undefined ? stored.lastAccessedDate : pwa.lastAccessedDate,
+          accessLogs: Array.isArray(stored.accessLogs) ? stored.accessLogs : pwa.accessLogs,
+          accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
+          accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
+        });
+      } else {
+        activeMap.set(pwa.id, pwa);
+      }
+    });
+
+  // 2. Add any stored PWAs from db.pwas that are not yet in activeMap and not deleted
+  for (const [id, stored] of Object.entries(db.pwas || {})) {
+    if (db.deletedIds.includes(id) || !stored || isAndroidOrRedroidApp(stored as any)) continue;
+    if (!activeMap.has(id)) {
+      activeMap.set(id, {
+        id: stored.id || id,
+        name: stored.name || 'PWA',
+        category: stored.category || 'Geral',
+        group: stored.group || stored.category || 'Geral',
+        folderId: stored.folderId ?? null,
+        icon: stored.icon || `/api/icon?name=${encodeURIComponent(stored.name || 'PWA')}`,
+        url: stored.url || '',
+        profileDirectory: stored.profileDirectory,
+        aliases: stored.aliases,
+        flags: stored.flags,
+        clonedFromId: stored.clonedFromId,
+        notes: stored.notes || '',
+        rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
+        pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
+        temperature: stored.temperature ?? null,
+        lastAccessedDate: stored.lastAccessedDate || null,
+        accessLogs: stored.accessLogs || [],
+        accessHistory: stored.accessHistory || [],
+        accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : 0,
+      });
+    }
+  }
+
+  const activeItems = Array.from(activeMap.values());
+  const groupsSet = new Set<string>(Array.isArray(db.groups) ? db.groups : []);
+  activeItems.forEach((p) => groupsSet.add(p.group || p.category || 'Geral'));
+  if (groupsSet.size === 0) groupsSet.add('Geral');
+  const groups = Array.from(groupsSet);
+
+  const profileSet = new Set<string>();
+  const chromeProfilesRaw = getDiscoveredChromeProfiles();
+  chromeProfilesRaw.forEach((p) => profileSet.add(p.directory));
+  activeItems.forEach((p) => {
+    if (p.profileDirectory) profileSet.add(p.profileDirectory);
+  });
+  if (profileSet.size === 0) profileSet.add('Default');
+
+  const chromeProfiles = Array.from(profileSet).map((dir) => {
+    const match = chromeProfilesRaw.find((p) => p.directory === dir);
+    return {
+      name: match?.displayName || (dir === 'Default' ? 'Default (Principal)' : dir),
+      directory: dir,
+    };
+  });
+
+  return {
+    activeItems,
+    groups,
+    groupColors: db.groupColors || {},
+    chromeProfiles,
+  };
+}
+
+function ensureServerPwa(db: ServerDb, id: string): ServerPWAState | null {
+  if (db.pwas[id]) return db.pwas[id];
+  const snapshot = buildUnifiedHubSnapshot(db);
+  const found = snapshot.activeItems.find((it) => it && it.id === id);
+  if (!found) return null;
+  db.pwas[id] = {
+    ...found,
+    updatedAt: new Date().toISOString(),
+  };
+  return db.pwas[id];
+}
+
 // GET /api/pwas - Unified endpoint for Hub frontend loading
 app.get('/api/pwas', (_req, res) => {
   try {
     const db = getDb();
-    const activeMap = new Map<string, any>();
-
-    // 1. First add scanned desktop PWAs from disk
-    const { items: consolidatedApps } = scanLocalPWAsWithStats();
-    const pwaItems = convertParsedToPWAs(consolidatedApps);
-    pwaItems
-      .filter((pwa) => !db.deletedIds.includes(pwa.id) && !isAndroidOrRedroidApp(pwa))
-      .forEach((pwa) => {
-        const stored = findStoredState(pwa, db);
-        if (stored) {
-          const workingIcon = isPreservableIconUrl(stored.icon) ? stored.icon : pwa.icon;
-          const mergedProfile = stored.profileDirectory || pwa.profileDirectory;
-          activeMap.set(pwa.id, {
-            ...pwa,
-            name: stored.name || pwa.name,
-            category: stored.category || pwa.category,
-            group: stored.group || stored.category || pwa.category,
-            folderId: stored.folderId !== undefined ? stored.folderId : pwa.folderId,
-            icon: workingIcon || pwa.icon,
-            profileDirectory: mergedProfile,
-            aliases: Array.isArray(stored.aliases) ? stored.aliases : pwa.aliases,
-            ...(stored.flags ? { flags: stored.flags } : {}),
-            ...(stored.clonedFromId ? { clonedFromId: stored.clonedFromId } : {}),
-            notes: stored.notes !== undefined ? stored.notes : pwa.notes,
-            rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
-            pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
-            lastAccessedDate: stored.lastAccessedDate || pwa.lastAccessedDate,
-            accessLogs: Array.isArray(stored.accessLogs) ? stored.accessLogs : pwa.accessLogs,
-            accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
-            accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
-          });
-        } else {
-          activeMap.set(pwa.id, pwa);
-        }
-      });
-
-    // 2. Add any stored PWAs from db.pwas that are not yet in activeMap and not deleted
-    for (const [id, stored] of Object.entries(db.pwas || {})) {
-      if (db.deletedIds.includes(id) || !stored || isAndroidOrRedroidApp(stored as any)) continue;
-      if (!activeMap.has(id)) {
-        activeMap.set(id, {
-          id: stored.id || id,
-          name: stored.name || 'PWA',
-          category: stored.category || 'Geral',
-          group: stored.group || stored.category || 'Geral',
-          folderId: stored.folderId ?? null,
-          icon: stored.icon || `/api/icon?name=${encodeURIComponent(stored.name || 'PWA')}`,
-          url: stored.url || '',
-          profileDirectory: stored.profileDirectory || 'Default',
-          aliases: stored.aliases,
-          flags: stored.flags,
-          clonedFromId: stored.clonedFromId,
-          notes: stored.notes || '',
-          rating: typeof stored.rating === 'number' ? stored.rating : (stored.pinned ? 5 : 0),
-          pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
-          temperature: stored.temperature ?? null,
-          lastAccessedDate: stored.lastAccessedDate || null,
-          accessLogs: stored.accessLogs || [],
-          accessHistory: stored.accessHistory || [],
-          accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : 0,
-        });
-      }
-    }
-
-    const activeItems = Array.from(activeMap.values());
-    const groupsSet = new Set<string>();
-    activeItems.forEach((p) => groupsSet.add(p.group || p.category || 'Geral'));
-    if (groupsSet.size === 0) groupsSet.add('Geral');
-    const groups = Array.from(groupsSet);
-
-    const profileSet = new Set<string>();
-    const chromeProfilesRaw = getDiscoveredChromeProfiles();
-    chromeProfilesRaw.forEach((p) => profileSet.add(p.directory));
-    activeItems.forEach((p) => {
-      if (p.profileDirectory) profileSet.add(p.profileDirectory);
-    });
-    if (profileSet.size === 0) profileSet.add('Default');
-
-    const chromeProfiles = Array.from(profileSet).map((dir) => {
-      const match = chromeProfilesRaw.find((p) => p.directory === dir);
-      return {
-        name: match?.displayName || (dir === 'Default' ? 'Default (Principal)' : dir),
-        directory: dir,
-      };
-    });
+    const { activeItems, groups, groupColors, chromeProfiles } = buildUnifiedHubSnapshot(db);
 
     return res.json({
       success: true,
       pwas: activeItems,
       folders: db.folders || [],
       groups,
+      groupColors,
       chromeProfiles,
     });
   } catch (err) {
     console.error('Erro em GET /api/pwas:', err);
-    return res.status(500).json({ success: false, pwas: [], folders: [], groups: ['Geral'], chromeProfiles: [], error: (err as Error).message });
+    return res.status(500).json({ success: false, pwas: [], folders: [], groups: ['Geral'], groupColors: {}, chromeProfiles: [], error: (err as Error).message });
+  }
+});
+
+// GET /api/state - Extension & quick sync state endpoint
+app.get('/api/state', (_req, res) => {
+  try {
+    const db = getDb();
+    const { activeItems, groups, groupColors, chromeProfiles } = buildUnifiedHubSnapshot(db);
+    return res.json({
+      success: true,
+      pwas: activeItems,
+      folders: db.folders || [],
+      groups,
+      groupColors,
+      chromeProfiles,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, pwas: [], folders: [], error: (err as Error).message });
   }
 });
 
@@ -1375,7 +1434,7 @@ app.post('/api/pwas/bulk-delete', (req, res) => {
   }
 });
 
-// POST /api/pwas/bulk-profile - Update profile for multiple PWAs
+// POST /api/pwas/bulk-profile - Update or clear Chrome profile for multiple PWAs
 app.post('/api/pwas/bulk-profile', (req, res) => {
   try {
     const { ids, profileDirectory } = req.body || {};
@@ -1383,15 +1442,26 @@ app.post('/api/pwas/bulk-profile', (req, res) => {
       return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
     }
     const db = getDb();
-    const prof = profileDirectory ? String(profileDirectory) : 'Default';
+    const targetProfile =
+      typeof profileDirectory === 'string' && profileDirectory.trim()
+        ? normalizeChromeProfileInput(profileDirectory.trim())
+        : undefined;
+    let updatedCount = 0;
     ids.forEach((id: string) => {
-      if (db.pwas[id]) {
-        db.pwas[id] = { ...db.pwas[id], profileDirectory: prof, updatedAt: new Date().toISOString() };
+      const target = ensureServerPwa(db, id);
+      if (target) {
+        const sanitized = sanitizeLauncherMetadataForProfile(target as unknown as PWAItem, targetProfile);
+        db.pwas[id] = {
+          ...(sanitized.item as unknown as ServerPWAState),
+          profileDirectory: targetProfile,
+          updatedAt: new Date().toISOString(),
+        };
+        updatedCount++;
       }
     });
     saveServerDb(db);
-    broadcastHubEvent('pwas_bulk_profile_updated', { ids, profileDirectory: prof });
-    return res.json({ success: true, count: ids.length });
+    broadcastHubEvent('pwas_bulk_profile_updated', { ids, profileDirectory: targetProfile || null });
+    return res.json({ success: true, count: updatedCount, profileDirectory: targetProfile || null });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1406,14 +1476,17 @@ app.post(['/api/pwas/bulk-folder', '/api/pwas/batch-folder'], (req, res) => {
     }
     const db = getDb();
     const fid = folderId ? String(folderId) : null;
+    let updatedCount = 0;
     ids.forEach((id: string) => {
-      if (db.pwas[id]) {
-        db.pwas[id] = { ...db.pwas[id], folderId: fid, updatedAt: new Date().toISOString() };
+      const target = ensureServerPwa(db, id);
+      if (target) {
+        db.pwas[id] = { ...target, folderId: fid, updatedAt: new Date().toISOString() };
+        updatedCount++;
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_bulk_folder_updated', { ids, folderId: fid });
-    return res.json({ success: true, count: ids.length });
+    return res.json({ success: true, count: updatedCount });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1429,23 +1502,29 @@ app.post('/api/pwas/batch-status', (req, res) => {
     const db = getDb();
     const today = getTodayString();
     const nowIso = new Date().toISOString();
+    let updatedCount = 0;
     ids.forEach((id: string) => {
-      if (db.pwas[id]) {
-        const item = db.pwas[id];
+      const item = ensureServerPwa(db, id);
+      if (item) {
         const isToday = item.lastAccessedDate && item.lastAccessedDate.startsWith(today);
         if (mode === 'accessed' || (mode === 'toggle' && !isToday)) {
           item.lastAccessedDate = nowIso;
           item.accessCount = (item.accessCount || 0) + 1;
           item.accessLogs = [nowIso, ...(item.accessLogs || [])].slice(0, 50);
+          item.accessHistory = [
+            { timestamp: nowIso, source: 'hub' as const, profileDirectory: item.profileDirectory },
+            ...(item.accessHistory || []),
+          ].slice(0, 80);
         } else if (mode === 'pending' || (mode === 'toggle' && isToday)) {
           item.lastAccessedDate = null;
         }
         item.updatedAt = nowIso;
+        updatedCount++;
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_status_updated', { ids, mode });
-    return res.json({ success: true, count: ids.length });
+    return res.json({ success: true, count: updatedCount });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1460,14 +1539,17 @@ app.post('/api/pwas/batch-rating', (req, res) => {
     }
     const db = getDb();
     const r = typeof rating === 'number' ? Math.max(0, Math.min(5, Math.round(rating))) : 0;
+    let updatedCount = 0;
     ids.forEach((id: string) => {
-      if (db.pwas[id]) {
-        db.pwas[id] = { ...db.pwas[id], rating: r, pinned: r > 0, updatedAt: new Date().toISOString() };
+      const target = ensureServerPwa(db, id);
+      if (target) {
+        db.pwas[id] = { ...target, rating: r, pinned: r > 0, updatedAt: new Date().toISOString() };
+        updatedCount++;
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_rating_updated', { ids, rating: r });
-    return res.json({ success: true, count: ids.length });
+    return res.json({ success: true, count: updatedCount });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1482,14 +1564,74 @@ app.post('/api/pwas/batch-group', (req, res) => {
     }
     const db = getDb();
     const g = group ? String(group).trim() : 'Geral';
+    let updatedCount = 0;
     ids.forEach((id: string) => {
-      if (db.pwas[id]) {
-        db.pwas[id] = { ...db.pwas[id], group: g, category: g, updatedAt: new Date().toISOString() };
+      const target = ensureServerPwa(db, id);
+      if (target) {
+        db.pwas[id] = { ...target, group: g, category: g, updatedAt: new Date().toISOString() };
+        updatedCount++;
       }
     });
+    if (g && (!Array.isArray(db.groups) || !db.groups.includes(g))) {
+      db.groups = [...(db.groups || []), g];
+    }
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_group_updated', { ids, group: g });
-    return res.json({ success: true, count: ids.length });
+    return res.json({ success: true, count: updatedCount });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/pwas/batch-flags - Set or clear COM / RB / BON daily flags (and optional moneyDate)
+app.post('/api/pwas/batch-flags', (req, res) => {
+  try {
+    const { ids, flag, state, clearDaily, clearMoneyDate, todayStr } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
+    }
+    const db = getDb();
+    const targetIds = new Set(ids.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0));
+    const currentToday = typeof todayStr === 'string' && todayStr ? todayStr : getTodayString();
+
+    const materialized: PWAItem[] = [];
+    for (const id of targetIds) {
+      const item = ensureServerPwa(db, id);
+      if (item) materialized.push(item as unknown as PWAItem);
+    }
+
+    let nextItems = materialized;
+    if (clearDaily || clearMoneyDate) {
+      nextItems = batchClearFlags(nextItems, targetIds, {
+        clearDaily: Boolean(clearDaily),
+        clearMoneyDate: Boolean(clearMoneyDate),
+      });
+    } else if (flag === 'com' || flag === 'rb' || flag === 'bon') {
+      nextItems = batchSetDailyFlag(
+        nextItems,
+        targetIds,
+        flag as DailyFlagKey,
+        state as boolean | DailyFlagState | null,
+        currentToday
+      );
+    } else {
+      return res.status(400).json({ success: false, error: 'Parâmetro flag inválido' });
+    }
+
+    const nowIso = new Date().toISOString();
+    for (const updated of nextItems) {
+      if (db.pwas[updated.id]) {
+        db.pwas[updated.id] = {
+          ...db.pwas[updated.id],
+          flags: updated.flags,
+          updatedAt: nowIso,
+        };
+      }
+    }
+
+    saveServerDb(db);
+    broadcastHubEvent('pwas_batch_flags_updated', { ids: Array.from(targetIds) });
+    return res.json({ success: true, count: nextItems.length });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1503,9 +1645,10 @@ app.post('/api/pwas/batch-update', (req, res) => {
       return res.status(400).json({ success: false, error: 'Nenhum ID fornecido' });
     }
     const db = getDb();
+    let updatedCount = 0;
     ids.forEach((id: string) => {
-      if (db.pwas[id]) {
-        const item = db.pwas[id];
+      const item = ensureServerPwa(db, id);
+      if (item) {
         if (patch.group) {
           item.group = String(patch.group).trim();
           item.category = item.group;
@@ -1514,7 +1657,13 @@ app.post('/api/pwas/batch-update', (req, res) => {
           item.folderId = patch.folderId ? String(patch.folderId) : null;
         }
         if (patch.profileDirectory !== undefined) {
-          item.profileDirectory = patch.profileDirectory ? String(patch.profileDirectory) : 'Default';
+          const normalized =
+            typeof patch.profileDirectory === 'string' && patch.profileDirectory.trim()
+              ? normalizeChromeProfileInput(patch.profileDirectory.trim())
+              : undefined;
+          const sanitized = sanitizeLauncherMetadataForProfile(item as unknown as PWAItem, normalized);
+          Object.assign(item, sanitized.item);
+          item.profileDirectory = normalized;
         }
         if (typeof patch.rating === 'number') {
           item.rating = Math.max(0, Math.min(5, Math.round(patch.rating)));
@@ -1524,11 +1673,12 @@ app.post('/api/pwas/batch-update', (req, res) => {
           item.notes = patch.notesMode === 'append' ? `${item.notes || ''}\n${patch.notes}`.trim() : patch.notes;
         }
         item.updatedAt = new Date().toISOString();
+        updatedCount++;
       }
     });
     saveServerDb(db);
     broadcastHubEvent('pwas_batch_updated', { ids });
-    return res.json({ success: true, count: ids.length });
+    return res.json({ success: true, count: updatedCount });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1574,8 +1724,51 @@ app.post('/api/pwas/reset-today', (_req, res) => {
 });
 
 // POST /api/pwas/refresh-icons
-app.post('/api/pwas/refresh-icons', (_req, res) => {
-  return res.json({ success: true });
+app.post('/api/pwas/refresh-icons', async (req, res) => {
+  serverActivity.activeIcons += 1;
+  try {
+    const db = getDb();
+    const requestedIds: string[] = Array.isArray(req.body?.ids)
+      ? req.body.ids.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+      : Object.keys(db.pwas || {});
+    const token = Date.now();
+    let refreshed = 0;
+
+    for (const id of requestedIds.slice(0, 60)) {
+      const item = ensureServerPwa(db, id);
+      if (!item || !item.url) continue;
+      const domain = getCleanDomain(item.url);
+      if (!domain) continue;
+      iconBufferCache.delete(domain);
+      try {
+        const webIcon = await fetchAuthenticWebIcon(domain);
+        if (webIcon) {
+          iconBufferCache.set(domain, webIcon);
+        }
+      } catch {
+        // Ignore transient external network errors per domain
+      }
+      const baseIcon =
+        item.icon && isPreservableIconUrl(item.icon) && !item.icon.startsWith('data:')
+          ? item.icon
+          : `/api/icon?domain=${encodeURIComponent(domain)}&name=${encodeURIComponent(item.name || domain)}`;
+      if (!baseIcon.startsWith('data:')) {
+        item.icon = appendCacheBuster(baseIcon, token);
+        item.updatedAt = new Date().toISOString();
+        refreshed++;
+      }
+    }
+
+    if (refreshed > 0) {
+      saveServerDb(db);
+      broadcastHubEvent('state_updated', { source: 'refresh_icons', count: refreshed });
+    }
+    return res.json({ success: true, refreshed });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  } finally {
+    serverActivity.activeIcons = Math.max(0, serverActivity.activeIcons - 1);
+  }
 });
 
 // POST /api/pwas/clone
@@ -1705,6 +1898,196 @@ app.patch('/api/folders/:id', (req, res) => {
     saveServerDb(db);
     broadcastHubEvent('folders_updated', { folders: db.folders });
     return res.json({ success: true, folder, folders: db.folders });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// Group management endpoints (custom groups + translucent colors)
+app.post('/api/groups', (req, res) => {
+  try {
+    const cleanName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const colorKey = typeof req.body?.colorKey === 'string' ? req.body.colorKey.trim() : '';
+    if (!cleanName) return res.status(400).json({ success: false, error: 'Nome do grupo obrigatório' });
+    const db = getDb();
+    if (!db.groups) db.groups = [];
+    if (!db.groups.includes(cleanName)) {
+      db.groups.push(cleanName);
+    }
+    if (colorKey) {
+      if (!db.groupColors) db.groupColors = {};
+      db.groupColors[cleanName] = colorKey;
+    }
+    saveServerDb(db);
+    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
+    return res.json({ success: true, groups: db.groups, groupColors: db.groupColors });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/groups/rename', (req, res) => {
+  try {
+    const oldName = typeof req.body?.oldName === 'string' ? req.body.oldName.trim() : '';
+    const newName = typeof req.body?.newName === 'string' ? req.body.newName.trim() : '';
+    const colorKey = typeof req.body?.colorKey === 'string' ? req.body.colorKey.trim() : '';
+    if (!oldName || !newName) {
+      return res.status(400).json({ success: false, error: 'Nomes do grupo obrigatórios' });
+    }
+    const db = getDb();
+    if (!db.groups) db.groups = [];
+    if (!db.groupColors) db.groupColors = {};
+    db.groups = db.groups.map((g) => (g === oldName ? newName : g));
+    if (!db.groups.includes(newName)) db.groups.push(newName);
+    if (oldName !== newName && db.groupColors[oldName] && !colorKey) {
+      db.groupColors[newName] = db.groupColors[oldName];
+      delete db.groupColors[oldName];
+    } else if (colorKey) {
+      if (oldName !== newName) delete db.groupColors[oldName];
+      db.groupColors[newName] = colorKey;
+    }
+    for (const pwa of Object.values(db.pwas || {})) {
+      if (pwa && (pwa.group === oldName || pwa.category === oldName)) {
+        pwa.group = newName;
+        pwa.category = newName;
+        pwa.updatedAt = new Date().toISOString();
+      }
+    }
+    saveServerDb(db);
+    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
+    return res.json({ success: true, groups: db.groups, groupColors: db.groupColors });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.post('/api/groups/color', (req, res) => {
+  try {
+    const groupName = typeof req.body?.groupName === 'string' ? req.body.groupName.trim() : '';
+    const colorKey = typeof req.body?.colorKey === 'string' ? req.body.colorKey.trim() : '';
+    if (!groupName || !colorKey) {
+      return res.status(400).json({ success: false, error: 'Grupo e cor obrigatórios' });
+    }
+    const db = getDb();
+    if (!db.groupColors) db.groupColors = {};
+    db.groupColors[groupName] = colorKey;
+    saveServerDb(db);
+    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
+    return res.json({ success: true, groupColors: db.groupColors });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+app.delete('/api/groups/:name', (req, res) => {
+  try {
+    const groupName = String(req.params.name || '').trim();
+    if (!groupName || groupName === 'Geral') {
+      return res.status(400).json({ success: false, error: 'Grupo inválido' });
+    }
+    const db = getDb();
+    db.groups = (db.groups || []).filter((g) => g !== groupName);
+    if (db.groupColors) delete db.groupColors[groupName];
+    for (const pwa of Object.values(db.pwas || {})) {
+      if (pwa && (pwa.group === groupName || pwa.category === groupName)) {
+        pwa.group = 'Geral';
+        pwa.category = 'Geral';
+        pwa.updatedAt = new Date().toISOString();
+      }
+    }
+    saveServerDb(db);
+    broadcastHubEvent('groups_updated', { groups: db.groups, groupColors: db.groupColors });
+    return res.json({ success: true, groups: db.groups, groupColors: db.groupColors });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/desktop/rescan - Rescan local Ubuntu .desktop PWAs
+app.post('/api/desktop/rescan', (_req, res) => {
+  try {
+    const { items: consolidatedApps, stats } = scanLocalPWAsWithStats();
+    const pwaItems = convertParsedToPWAs(consolidatedApps);
+    const db = getDb();
+    let added = 0;
+    for (const pwa of pwaItems) {
+      if (db.deletedIds.includes(pwa.id) || isAndroidOrRedroidApp(pwa)) continue;
+      if (!findStoredState(pwa, db)) {
+        db.pwas[pwa.id] = {
+          id: pwa.id,
+          name: pwa.name,
+          url: pwa.url,
+          category: pwa.category,
+          group: pwa.group || pwa.category,
+          icon: pwa.icon,
+          rawFileName: pwa.rawFileName,
+          appId: pwa.appId,
+          profileDirectory: pwa.profileDirectory,
+          notes: pwa.notes || '',
+          rating: pwa.rating ?? 0,
+          pinned: Boolean(pwa.pinned),
+          lastAccessedDate: pwa.lastAccessedDate ?? null,
+          accessLogs: pwa.accessLogs || [],
+          accessHistory: pwa.accessHistory || [],
+          accessCount: pwa.accessCount || 0,
+          createdAt: pwa.createdAt,
+          updatedAt: new Date().toISOString(),
+        };
+        added++;
+      }
+    }
+    if (added > 0) saveServerDb(db);
+    return res.json({ success: true, added, stats });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: (err as Error).message });
+  }
+});
+
+// POST /api/desktop/upload - Parse uploaded .desktop file contents as JSON { files: [{ name, content }] }
+app.post('/api/desktop/upload', (req, res) => {
+  try {
+    const files = Array.isArray(req.body?.files) ? req.body.files : [];
+    const parsedApps: ParsedDesktopApp[] = [];
+    for (const file of files) {
+      if (!file || typeof file.content !== 'string') continue;
+      const parsed = parseDesktopFile(file.content, String(file.name || 'app.desktop'));
+      if (parsed && !isAndroidOrRedroidApp(parsed)) {
+        parsedApps.push(parsed);
+      }
+    }
+    const { items: consolidated } = deduplicateDesktopApps(parsedApps);
+    const pwaItems = convertParsedToPWAs(consolidated);
+    const db = getDb();
+    let importedCount = 0;
+    for (const pwa of pwaItems) {
+      if (isAndroidOrRedroidApp(pwa)) continue;
+      db.deletedIds = db.deletedIds.filter((id) => id !== pwa.id);
+      db.pwas[pwa.id] = {
+        ...(db.pwas[pwa.id] || {}),
+        id: pwa.id,
+        name: pwa.name,
+        url: pwa.url,
+        category: pwa.category,
+        group: pwa.group || pwa.category,
+        icon: pwa.icon,
+        rawFileName: pwa.rawFileName,
+        appId: pwa.appId,
+        profileDirectory: pwa.profileDirectory,
+        notes: pwa.notes || '',
+        rating: pwa.rating ?? 0,
+        pinned: Boolean(pwa.pinned),
+        lastAccessedDate: pwa.lastAccessedDate ?? null,
+        accessLogs: pwa.accessLogs || [],
+        accessHistory: pwa.accessHistory || [],
+        accessCount: pwa.accessCount || 0,
+        createdAt: pwa.createdAt,
+        updatedAt: new Date().toISOString(),
+      };
+      importedCount++;
+    }
+    saveServerDb(db);
+    broadcastHubEvent('state_updated', { source: 'desktop_upload' });
+    return res.json({ success: true, importedCount });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -1952,7 +2335,7 @@ app.patch('/api/pwas/:id', (req, res) => {
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ success: false, error: 'ID obrigatório' });
     const db = getDb();
-    const existing = db.pwas[id];
+    const existing = ensureServerPwa(db, id);
     if (!existing) {
       return res.status(404).json({ success: false, error: 'PWA não encontrada' });
     }
@@ -1965,6 +2348,9 @@ app.patch('/api/pwas/:id', (req, res) => {
     }
     if (typeof patch.url === 'string' && patch.url.trim()) {
       next.url = patch.url.trim();
+    }
+    if (typeof patch.icon === 'string' && patch.icon.trim()) {
+      next.icon = patch.icon.trim();
     }
     if (typeof patch.notes === 'string') {
       next.notes = patch.notes;
@@ -1983,6 +2369,13 @@ app.patch('/api/pwas/:id', (req, res) => {
       const clamped = Math.max(0, Math.min(5, Math.round(patch.rating)));
       next.rating = clamped;
       next.pinned = clamped > 0;
+    } else if (typeof patch.pinned === 'boolean') {
+      next.pinned = patch.pinned;
+      if (patch.pinned && (!next.rating || next.rating === 0)) {
+        next.rating = 5;
+      } else if (!patch.pinned) {
+        next.rating = 0;
+      }
     }
     if (patch.temperature === 'hot' || patch.temperature === 'warm' || patch.temperature === 'cold') {
       next.temperature = patch.temperature;
@@ -2041,8 +2434,30 @@ app.patch('/api/pwas/:id', (req, res) => {
       next.accessLogs = marked.accessLogs;
       next.accessHistory = marked.accessHistory;
       next.accessCount = marked.accessCount;
-    } else if (patch.markAccessedToday === false) {
+    } else if (patch.markAccessedToday === false || patch.lastAccessedDate === null) {
       next.lastAccessedDate = null;
+    } else if (typeof patch.lastAccessedDate === 'string' && patch.lastAccessedDate.trim()) {
+      const marked = markAsAccessed(
+        {
+          id: next.id,
+          name: next.name || 'PWA',
+          url: next.url || '',
+          category: next.category || 'Geral',
+          notes: next.notes || '',
+          lastAccessedDate: next.lastAccessedDate || null,
+          accessLogs: next.accessLogs,
+          accessHistory: next.accessHistory,
+          accessCount: next.accessCount || 0,
+          profileDirectory: next.profileDirectory,
+          createdAt: next.createdAt || new Date().toISOString(),
+        },
+        new Date(patch.lastAccessedDate),
+        getTodayString()
+      );
+      next.lastAccessedDate = marked.lastAccessedDate;
+      next.accessLogs = marked.accessLogs;
+      next.accessHistory = marked.accessHistory;
+      next.accessCount = marked.accessCount;
     }
 
     next.updatedAt = new Date().toISOString();
@@ -3388,7 +3803,7 @@ app.post('/api/work-sessions', async (req, res) => {
       selectedItems = rawItems as PWAItem[];
     } else if (Array.isArray(pwaIds) && pwaIds.length > 0) {
       selectedItems = pwaIds
-        .map((id: string) => db.pwas[id])
+        .map((id: string) => ensureServerPwa(db, id))
         .filter(Boolean) as unknown as PWAItem[];
     }
 
