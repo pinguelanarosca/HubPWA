@@ -53,6 +53,7 @@ import { createDefaultExtensionConfig } from '../utils/extensionConfigLogic';
 import {
   getTemperatureDisplay,
   getWorkSessionProgress,
+  navigateWorkSession,
 } from '../utils/workSessionLogic';
 import { PWAIcon } from './PWAIcon';
 import { StarRating } from './StarRating';
@@ -259,7 +260,18 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
         }
 
         if (wsRes.ok && wsRes.data?.session) {
-          setSession(wsRes.data.session);
+          let s = wsRes.data.session;
+          if (s.status === 'active') {
+            const targetIndex =
+              s.currentIndex >= 0 && s.currentIndex < s.items.length
+                ? s.currentIndex
+                : s.items.findIndex((i) => i.status === 'pending') >= 0
+                ? s.items.findIndex((i) => i.status === 'pending')
+                : 0;
+            const resNav = navigateWorkSession(s, 'start', targetIndex);
+            s = resNav.session;
+          }
+          setSession(s);
           setError(null);
           if (wsRes.data.itemsMeta) {
             const nextMap = new Map<string, PWAItem>();
