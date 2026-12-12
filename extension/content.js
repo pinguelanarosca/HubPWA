@@ -5,7 +5,6 @@
   var STORAGE_SESSION_KEY = 'hubpwa_active_work_session_v1';
   var STORAGE_HUD_EXPANDED_KEY = 'hubpwa_hud_expanded_v1';
   var STORAGE_HUD_POSITION_KEY = 'hubpwa_hud_position_v1';
-  var STORAGE_CONFIG_KEY = 'hubpwa_extension_config_v1';
 
   // Bridge HubPWA web app <-> extension background service worker
   var isLocalHubHost =
@@ -84,7 +83,7 @@
     return;
   }
 
-  // External site execution: Auto-reinjected Futuristic Draggable/Collapsible Vertical HUD
+  // Session HUD on external pages
   var HOST_ID = 'hubpwa-ext-shadow-host';
   if (document.getElementById(HOST_ID)) return;
 
@@ -94,9 +93,9 @@
     hudExpanded: false,
     hudPosition: null, // { x, y } persisted in chrome.storage.local
     hubOrigin: 'http://127.0.0.1:3030',
-    config: null,
     session: null,
     lastError: '',
+    saveFeedback: '',
     pwasMap: {},
     folders: [],
     groups: [],
@@ -105,7 +104,6 @@
     iconCache: {}, // rawIconUrl -> dataUrl
     menuExpanded: false,
     queueOpen: false,
-    saveFeedback: '',
   };
 
   var renderGeneration = 0;
@@ -234,7 +232,7 @@
     '.hp-in-field:focus { border-color: #2dd4bf; }',
     /* Vertical Section 5: Bottom Action Columns */
     '.hp-bottom-col { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }',
-    '.hp-icon-tools { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }',
+    '.hp-icon-tools { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }',
     '.hp-sq-btn { width: 100%; height: 28px; border-radius: 8px; background: rgba(11, 22, 26, 0.88); border: 1px solid rgba(45, 212, 191, 0.28); color: #cbd5e1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; font-size: 13px; font-weight: 700; }',
     '.hp-sq-btn:hover { border-color: #2dd4bf; color: #fff; background: rgba(18, 38, 44, 0.95); }',
     '.hp-sq-btn.is-active { border-color: #2dd4bf; color: #2dd4bf; background: rgba(20, 184, 166, 0.16); }',
@@ -510,7 +508,6 @@
     prefetchNeighborAndQueueIcons();
     renderUI();
   }
-
 
 
   function showSaveMessage(msg) {
@@ -928,10 +925,10 @@
           '<div class="hp-cap-nav-pair">' +
           '<button type="button" class="hp-cap-icon-btn" data-act="prev"' +
           (curIdx <= 0 ? ' disabled' : '') +
-          ' title="Anterior (Alt+Shift+←)">&lsaquo;</button>' +
+          ' title="Anterior (Ctrl+Shift+←)">&lsaquo;</button>' +
           '<button type="button" class="hp-cap-icon-btn" data-act="next"' +
           (curIdx >= totalItems - 1 ? ' disabled' : '') +
-          ' title="Próxima (Alt+Shift+→)">&rsaquo;</button>' +
+          ' title="Próxima (Ctrl+Shift+→)">&rsaquo;</button>' +
           '</div>' +
           '<div class="hp-cap-tools-v">' +
           '<button type="button" class="hp-cap-icon-btn' +
@@ -1122,6 +1119,7 @@
         cardWrap.className = 'hp-card-wrap';
         cardWrap.setAttribute('data-testid', 'work-session-persistent-topbar');
 
+
         cardWrap.innerHTML =
           '<div class="hp-notch-row">' +
           '<div class="hp-brand-tab" data-drag-hud="1" title="Arrastar HUD">' +
@@ -1156,10 +1154,10 @@
           '<div class="hp-nav-row">' +
           '<button type="button" class="hp-pill-btn" data-act="prev"' +
           (curIdx <= 0 ? ' disabled' : '') +
-          ' title="Anterior (Alt+Shift+←)">&lsaquo; Anterior</button>' +
+          ' title="Anterior (Ctrl+Shift+←)">&lsaquo; Anterior</button>' +
           '<button type="button" class="hp-pill-btn" data-act="next"' +
           (curIdx >= totalItems - 1 ? ' disabled' : '') +
-          ' title="Próxima (Alt+Shift+→)">Próxima &rsaquo;</button>' +
+          ' title="Próxima (Ctrl+Shift+→)">Próxima &rsaquo;</button>' +
           '</div>' +
           '</div>' +
           /* Vertical Block 2: 3-Item Context Preview + Stars/Date + Flags */
@@ -1275,7 +1273,8 @@
               '<button type="button" class="hp-btn" data-act="refresh-icon">Atualizar Ícone</button>' +
               '<button type="button" class="hp-btn" data-act="list">Listagem Completa</button>' +
               '<button type="button" class="hp-btn hp-btn-primary" data-act="save-pwa">Salvar Dados</button>' +
-              '</div></div>'
+              '</div>' +
+              '</div>'
             : '') +
           /* Vertical Block 5: Bottom Tools + Fail/End Columns */
           '<div class="hp-bottom-col">' +
@@ -1525,6 +1524,7 @@
       shell.style.left = postClamp.x + 'px';
       shell.style.top = postClamp.y + 'px';
     }
+
   }
 
   async function refreshBootstrap() {
@@ -1544,7 +1544,6 @@
       if (typeof res.hudExpanded === 'boolean') state.hudExpanded = res.hudExpanded;
       if (res.hudPosition && typeof res.hudPosition.x === 'number') state.hudPosition = res.hudPosition;
       state.hubOrigin = res.hubOrigin || state.hubOrigin;
-      state.config = res.config || null;
       state.session = res.session || null;
       if (res.lastError) showTransientError(res.lastError);
       if (res.hubState) applyHubStatePayload(res.hubState);
@@ -1562,24 +1561,18 @@
     if (!isDraggingHud && !isDraggingQueue) renderUI();
   });
 
-  // Keyboard shortcuts fallback inside content pages (skipping when user is typing in any input)
-  window.addEventListener(
-    'keydown',
-    function (e) {
-      var isAltShift = e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey;
-      var isCtrlShift = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey;
-      if (!isAltShift && !isCtrlShift) return;
-      if (isTypingInPage()) return;
-      if (e.key === 'ArrowRight' && state.session && state.isControlledTab) {
-        e.preventDefault();
-        handleNavAction('next');
-      } else if (e.key === 'ArrowLeft' && state.session && state.isControlledTab) {
-        e.preventDefault();
-        handleNavAction('prev');
-      }
-    },
-    true
-  );
+  // Same-tab shortcuts, including when Chrome does not dispatch a registered command in an app window.
+  window.addEventListener('keydown', function (e) {
+    if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.repeat || e.isComposing) return;
+    if (!state.isControlledTab || !state.session || state.session.status !== 'active' || isTypingInPage()) return;
+    var action = { ArrowRight: 'next', ArrowLeft: 'prev', ArrowDown: 'reload' }[e.key];
+    if (!action) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    sendBg({ type: 'HUBPWA_WORK_SHORTCUT', action: action, sessionId: state.session.id }).then(function (res) {
+      if (res && res.error) showTransientError(res.error);
+    });
+  }, true);
 
   if (chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener(function (changes, area) {
@@ -1591,10 +1584,6 @@
       if (changes[STORAGE_HUD_POSITION_KEY] && changes[STORAGE_HUD_POSITION_KEY].newValue) {
         state.hudPosition = changes[STORAGE_HUD_POSITION_KEY].newValue;
         if (!isDraggingHud) renderUI();
-      }
-      if (changes[STORAGE_CONFIG_KEY] && changes[STORAGE_CONFIG_KEY].newValue) {
-        state.config = changes[STORAGE_CONFIG_KEY].newValue;
-        renderUI();
       }
       if (changes[STORAGE_SESSION_KEY]) {
         var nextBinding = changes[STORAGE_SESSION_KEY].newValue;

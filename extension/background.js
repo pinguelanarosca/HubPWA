@@ -1,14 +1,15 @@
 /* global chrome */
+
 (function () {
   'use strict';
 
   var DEFAULT_HUB_ORIGINS = ['http://127.0.0.1:3030', 'http://127.0.0.1:3000'];
-  var STORAGE_CONFIG_KEY = 'hubpwa_extension_config_v1';
   var STORAGE_SESSION_KEY = 'hubpwa_active_work_session_v1';
   var STORAGE_HUB_ORIGIN_KEY = 'hubpwa_hub_origin_v1';
   var STORAGE_HUD_EXPANDED_KEY = 'hubpwa_hud_expanded_v1';
   var STORAGE_HUD_POSITION_KEY = 'hubpwa_hud_position_v1';
 
+  var lastShortcut = null;
   var operationQueue = Promise.resolve();
   var cachedHubOrigin = null;
   var activeSessionBinding = null;
@@ -190,35 +191,6 @@
     } catch (_err) {
       return '';
     }
-  }
-
-  async function migrateLegacyStorageIfNeeded() {
-    var rawAll = await storageGet(null);
-    if (rawAll[STORAGE_CONFIG_KEY]) {
-      return rawAll[STORAGE_CONFIG_KEY];
-    }
-    var migrated = {
-      version: 1,
-      floatingMenuPosition: rawAll.floatingMenuPosition || { x: 24, y: 84 },
-      updatedAt: new Date().toISOString(),
-    };
-    await storageSet({ [STORAGE_CONFIG_KEY]: migrated });
-    return migrated;
-  }
-
-  async function syncExtensionConfigWithHub() {
-    var localCfg = await migrateLegacyStorageIfNeeded();
-    try {
-      var remote = await hubFetch('/api/extension/config');
-      if (remote && remote.config) {
-        var nextCfg = Object.assign({}, localCfg, remote.config);
-        await storageSet({ [STORAGE_CONFIG_KEY]: nextCfg });
-        return nextCfg;
-      }
-    } catch (_err) {
-      // Offline from Hub: keep local config
-    }
-    return localCfg;
   }
 
   async function loadSavedBinding() {
@@ -940,25 +912,45 @@
     }).catch(function () {});
   });
 
-  chrome.commands.onCommand.addListener(function (command) {
-    serialize(async function () {
-      var binding = await loadSavedBinding();
-      if ((command === 'hubpwa-next-url' || command === 'hubpwa-next-url-ctrl') && binding && binding.sessionId) {
-        await navigateSessionInBoundTab(binding.sessionId, 'next', undefined, { fromShortcut: true });
-        return;
-      }
-      if ((command === 'hubpwa-prev-url' || command === 'hubpwa-prev-url-ctrl') && binding && binding.sessionId) {
-        await navigateSessionInBoundTab(binding.sessionId, 'prev', undefined, { fromShortcut: true });
-        return;
-      }
+  async function handleWorkShortcut(action, source, senderTab, sessionId, receivedAt) {
+    var binding = await loadSavedBinding();
+    if (!binding || !binding.sessionId || !Number.isInteger(binding.tabId)) return { ok: true, skipped: true };
+    if (sessionId && sessionId !== binding.sessionId) return { ok: true, skipped: true };
+    if (binding.sessionSnapshot && binding.sessionSnapshot.status !== 'active') return { ok: true, skipped: true };
+    var tabs = senderTab ? [senderTab] : await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tabs || !tabs[0] || tabs[0].id !== binding.tabId) return { ok: true, skipped: true };
+    if (await isTypingInTab(binding.tabId)) return { ok: true, skippedTyping: true };
+    // Chrome commands and the page fallback can observe the same key press.
+    if (lastShortcut && lastShortcut.tabId === binding.tabId && lastShortcut.sessionId === binding.sessionId && lastShortcut.action === action &&
+        lastShortcut.source !== source && Math.abs(receivedAt - lastShortcut.receivedAt) < 500) {
+      return { ok: true, skippedDuplicate: true };
+    }
+    lastShortcut = { tabId: binding.tabId, sessionId: binding.sessionId, action: action, source: source, receivedAt: receivedAt };
+    if (action === 'reload') {
+      await chrome.tabs.reload(binding.tabId);
+      return { ok: true, reloaded: true };
+    }
+    return navigateSessionInBoundTab(binding.sessionId, action, undefined, { fromShortcut: true });
+  }
+
+  chrome.commands.onCommand.addListener(function (command, tab) {
+    var action = { 'hubpwa-next-url': 'next', 'hubpwa-prev-url': 'prev', 'hubpwa-reload-url': 'reload' }[command];
+    if (!action) return;
+    var receivedAt = Date.now();
+    serialize(function () {
+      return handleWorkShortcut(action, 'command', tab, null, receivedAt);
     }).catch(function () {});
   });
-
   chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     if (!msg || typeof msg !== 'object') return false;
     var tabId = sender && sender.tab && sender.tab.id;
+    var receivedAt = Date.now();
 
     serialize(async function () {
+      if (msg.type === 'HUBPWA_WORK_SHORTCUT' && ['next', 'prev', 'reload'].indexOf(msg.action) !== -1 && sender && sender.tab) {
+        return handleWorkShortcut(msg.action, 'content', sender.tab, msg.sessionId, receivedAt);
+      }
+
       if (msg.type === 'HUBPWA_PING') {
         return {
           ok: true,
@@ -1162,7 +1154,6 @@
       }
 
       if (msg.type === 'HUBPWA_GET_BOOTSTRAP') {
-        var config = await migrateLegacyStorageIfNeeded();
         var binding = await loadSavedBinding();
         var rawHud = await storageGet([STORAGE_HUD_EXPANDED_KEY, STORAGE_HUD_POSITION_KEY]);
         var hudExpanded = Boolean(rawHud[STORAGE_HUD_EXPANDED_KEY]);
@@ -1178,11 +1169,11 @@
             ? binding.sessionSnapshot
             : null;
 
+
         if (isControlledTab && binding.sessionId) {
           pushAsyncSessionMetadata(tabId, binding.sessionId).catch(function () {});
           ensureHubSseStream(binding.sessionId);
         }
-        syncExtensionConfigWithHub().catch(function () {});
 
         return {
           ok: true,
@@ -1191,7 +1182,6 @@
           hudExpanded: hudExpanded,
           hudPosition: hudPosition,
           hubOrigin: cachedHubOrigin || DEFAULT_HUB_ORIGINS[0],
-          config: config,
           binding: binding,
           session: session,
           lastError: (isControlledTab && binding && binding.lastError) || '',
@@ -1218,16 +1208,11 @@
         return { ok: true, data: endRes };
       }
 
-      if (msg.type === 'HUBPWA_SAVE_CONFIG' && msg.config) {
-        await storageSet({ [STORAGE_CONFIG_KEY]: msg.config });
-        var savedRes = await hubFetch('/api/extension/config', {
-          method: 'PUT',
-          body: JSON.stringify({ config: msg.config }),
-        }).catch(function () {
-          return null;
-        });
-        return { ok: true, config: (savedRes && savedRes.config) || msg.config };
+      if (msg.type === 'HUBPWA_API_FETCH') {
+        var apiData = await hubFetch(msg.path, msg.options);
+        return { ok: true, data: apiData };
       }
+
 
       throw new Error('Unsupported message type');
     })
@@ -1241,7 +1226,4 @@
     return true;
   });
 
-  chrome.runtime.onInstalled.addListener(function () {
-    syncExtensionConfigWithHub().catch(function () {});
-  });
 })();

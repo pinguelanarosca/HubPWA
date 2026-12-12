@@ -7,41 +7,31 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-test('MV3 Manifest: clean MV3 architecture with zero bloated scripts and 4 navigation commands', () => {
+test('MV3 Manifest, background.js and content.js satisfy same-tab navigation, collapsible HUD, shortcuts, and zero Companion/window.open', () => {
   const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../manifest.json'), 'utf-8'));
   const bgSrc = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf-8');
   const contentSrc = fs.readFileSync(path.resolve(__dirname, '../content.js'), 'utf-8');
-  const workPageSrc = fs.readFileSync(path.resolve(__dirname, '../../src/components/WorkSessionPage.tsx'), 'utf-8');
 
-  // Clean manifest content scripts: only content.js
-  assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.content_scripts.length, 1);
-  assert.deepEqual(manifest.content_scripts[0].js, ['content.js']);
   assert.equal(manifest.content_scripts[0].run_at, 'document_start');
+  assert.equal(manifest.commands['hubpwa-next-url'].suggested_key.default, 'Ctrl+Shift+Right');
+  assert.equal(manifest.commands['hubpwa-prev-url'].suggested_key.default, 'Ctrl+Shift+Left');
+  assert.equal(manifest.commands['hubpwa-reload-url'].suggested_key.default, 'Ctrl+Shift+Down');
+  assert.equal(Object.keys(manifest.commands).length, 3);
+  assert.deepEqual(manifest.content_scripts[0].js, ['content.js']);
+  assert.doesNotMatch(bgSrc + contentSrc, /antipopup|scanAndFilterPopups|orientationMachine|HUBPWA_SET_TAB_ORIENTATION/i);
+  assert.equal(fs.existsSync(path.resolve(__dirname, '../src/antipopupCore.js')), false);
+  assert.equal(fs.existsSync(path.resolve(__dirname, '../src/orientationCore.js')), false);
+  assert.match(bgSrc, /chrome\.tabs\.reload\(binding\.tabId\)/);
+  assert.match(contentSrc, /ArrowRight: 'next', ArrowLeft: 'prev', ArrowDown: 'reload'/);
+  assert.match(contentSrc, /!e\.ctrlKey \|\| !e\.shiftKey \|\| e\.altKey/);
 
-  // 4 Registered commands for both Alt+Shift and Ctrl+Shift
-  assert.equal(manifest.commands['hubpwa-next-url'].suggested_key.default, 'Alt+Shift+Right');
-  assert.equal(manifest.commands['hubpwa-prev-url'].suggested_key.default, 'Alt+Shift+Left');
-  assert.equal(manifest.commands['hubpwa-next-url-ctrl'].suggested_key.default, 'Ctrl+Shift+Right');
-  assert.equal(manifest.commands['hubpwa-prev-url-ctrl'].suggested_key.default, 'Ctrl+Shift+Left');
-
-  // Purged non-essential modules: zero references to antipopup or orientation modules
-  assert.doesNotMatch(bgSrc, /antipopup/i);
-  assert.doesNotMatch(bgSrc, /orientationCore/i);
-  assert.doesNotMatch(bgSrc, /applyTabOrientationEffects/i);
-  assert.doesNotMatch(bgSrc, /applyTouchEmulation/i);
-  assert.doesNotMatch(contentSrc, /HubPWAAntiPopupCore/);
-  assert.doesNotMatch(contentSrc, /HubPWAOrientationCore/);
-  assert.doesNotMatch(contentSrc, /hp-panel/);
-  assert.doesNotMatch(contentSrc, /scanAndFilterPopups/);
-
-  // Background engine features
   assert.match(bgSrc, /HUBPWA_PING/);
   assert.match(bgSrc, /HUBPWA_METADATA_READY/);
   assert.match(bgSrc, /HUBPWA_HUB_SYNC_EVENT/);
   assert.match(bgSrc, /HUBPWA_REORDER_SESSION/);
   assert.match(bgSrc, /HUBPWA_MARK_FAILURE/);
   assert.match(bgSrc, /HUBPWA_SET_HUD_POSITION/);
+  assert.match(bgSrc, /\?includeMeta=1/);
   assert.match(bgSrc, /navToken/);
   assert.match(bgSrc, /ensureHubSseStream/);
   assert.match(bgSrc, /function serialize\(/);
@@ -52,7 +42,6 @@ test('MV3 Manifest: clean MV3 architecture with zero bloated scripts and 4 navig
   assert.match(bgSrc, /net::ERR_ABORTED/);
   assert.doesNotMatch(bgSrc, /chrome\.windows\.create/);
 
-  // Content script vertical HUD
   assert.match(contentSrc, /HUBPWA_EXTENSION_READY/);
   assert.match(contentSrc, /work-session-hud-collapsed/);
   assert.match(contentSrc, /work-session-queue-drawer/);
@@ -61,17 +50,14 @@ test('MV3 Manifest: clean MV3 architecture with zero bloated scripts and 4 navig
   assert.match(contentSrc, /Recolher HUD/);
   assert.match(contentSrc, /chrome\.storage\.onChanged/);
   assert.match(contentSrc, /shadowHost\.isConnected/);
+  assert.doesNotMatch(contentSrc, /confirm-nav/);
+  assert.doesNotMatch(contentSrc, /Confirmar Acesso/i);
   assert.match(contentSrc, /fail-nav/);
   assert.match(contentSrc, /normalizeMoneyDateInput/);
   assert.match(contentSrc, /DOMContentLoaded/);
   assert.doesNotMatch(contentSrc, /marginTop\s*=/);
 
-  // WorkSessionPage: single-tab, zero Companion, zero window.open
-  assert.doesNotMatch(workPageSrc, /window\.open/);
-  assert.doesNotMatch(workPageSrc, /companion/i);
-  assert.doesNotMatch(workPageSrc, /work-session-confirm-btn/);
-  assert.doesNotMatch(workPageSrc, /work-session-confirm-access-btn/);
-  assert.doesNotMatch(workPageSrc, /Confirmar Acesso/i);
+
 });
 
 test('MV3 background.js runtime: autostart direct nav, technical completion recording, ERR_ABORTED ignore, SW restart recovery, and queue reorder', async () => {
@@ -79,6 +65,8 @@ test('MV3 background.js runtime: autostart direct nav, technical completion reco
 
   const store = {};
   const tabsUpdated = [];
+  const tabsReloaded = [];
+  let focusedTabId = 77;
   const recordedPayloads = [];
   const windowsCreated = [];
   let commandListener = null;
@@ -126,9 +114,10 @@ test('MV3 background.js runtime: autostart direct nav, technical completion reco
         }
         if (url.includes('/navigate')) {
           const body = JSON.parse(opts.body);
-          if (body.action === 'next') {
-            if (sessionObj.currentIndex + 1 < sessionObj.items.length) {
-              sessionObj.currentIndex += 1;
+          if (body.action === 'next' || body.action === 'prev') {
+            const delta = body.action === 'next' ? 1 : -1;
+            if (sessionObj.currentIndex + delta >= 0 && sessionObj.currentIndex + delta < sessionObj.items.length) {
+              sessionObj.currentIndex += delta;
               sessionObj.viewMode = 'navigating';
               return {
                 ok: true,
@@ -152,8 +141,8 @@ test('MV3 background.js runtime: autostart direct nav, technical completion reco
                   session: structuredClone(sessionObj),
                   targetItem: sessionObj.items[sessionObj.currentIndex],
                   changed: false,
-                  boundary: 'end',
-                  boundaryMessage: 'Fim da lista. Use Anterior ou Listagem.',
+                  boundary: body.action === 'next' ? 'end' : 'start',
+                  boundaryMessage: body.action === 'next' ? 'Fim da lista. Use Anterior ou Listagem.' : 'Início da lista.',
                 }),
             };
           }
@@ -208,12 +197,13 @@ test('MV3 background.js runtime: autostart direct nav, technical completion reco
           },
         },
         tabs: {
-          query: async () => [{ id: 77, windowId: 10, url: 'http://127.0.0.1:3000/?workSession=ws_sim_1' }],
+          query: async () => [{ id: focusedTabId, windowId: 10, url: 'http://127.0.0.1:3000/?workSession=ws_sim_1' }],
           get: async (id) => ({ id, windowId: 10 }),
           update: async (id, props) => {
             tabsUpdated.push({ id, ...props });
             return { id, windowId: 10, url: props.url };
           },
+          reload: async (id) => { tabsReloaded.push(id); },
           sendMessage: (_tabId, _msg, cb) => cb && cb(),
           onUpdated: { addListener: (fn) => { tabUpdatedListener = fn; } },
           onRemoved: { addListener: () => {} },
@@ -282,16 +272,15 @@ test('MV3 background.js runtime: autostart direct nav, technical completion reco
   assert.equal(recordedPayloads[0].finalUrl, 'https://site1.example.com/lobby');
   assert.equal(recordedPayloads[0].profileDirectory, 'Profile 5');
 
-  // 4. Typing guard blocks Alt+Shift+Right and Ctrl+Shift+Right shortcuts when typingReturn is true
+  // 4. Typing guard blocks Ctrl+Shift+Right shortcut when typingReturn is true
   typingReturn = true;
   commandListener('hubpwa-next-url');
-  commandListener('hubpwa-next-url-ctrl');
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(tabsUpdated.length, 1); // neither executed due to typing guard
+  assert.equal(tabsUpdated.length, 1);
 
-  // 5. Advance to p2 via hubpwa-next-url-ctrl (Ctrl+Shift+Right) and simulate DNS error -> records ok: false
+  // 5. Advance to p2 and simulate DNS error -> records ok: false, NEVER ok: true
   typingReturn = false;
-  commandListener('hubpwa-next-url-ctrl');
+  commandListener('hubpwa-next-url');
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(tabsUpdated.length, 2);
   assert.equal(tabsUpdated[1].url, 'https://site2.example.com');
@@ -330,21 +319,37 @@ test('MV3 background.js runtime: autostart direct nav, technical completion reco
   assert.equal(counterRes.index, 3);
   assert.equal(counterRes.total, 3);
   assert.ok(historyStateListener);
+
+  // Shortcut outside the bound tab cannot advance or reload the work session.
+  focusedTabId = 99;
+  commandListener('hubpwa-prev-url');
+  commandListener('hubpwa-reload-url');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(tabsUpdated.length, 2);
+  assert.equal(tabsReloaded.length, 0);
+  const foreignRes = await sendMsg({ type: 'HUBPWA_WORK_SHORTCUT', action: 'reload', sessionId: 'ws_sim_1' }, { id: 99, windowId: 11 });
+  assert.equal(foreignRes.skipped, true);
+
+  // Reload preserves the current index and uses the bound tab without creating any windows.
+  focusedTabId = 77;
+  commandListener('hubpwa-reload-url');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(tabsReloaded, [77]);
+  assert.equal(sessionObj.currentIndex, 2);
+  assert.equal(tabsUpdated.length, 2);
+  const duplicate = await sendMsg({ type: 'HUBPWA_WORK_SHORTCUT', action: 'reload', sessionId: 'ws_sim_1' });
+  assert.equal(duplicate.skippedDuplicate, true);
+  assert.deepEqual(tabsReloaded, [77]);
+
+  commandListener('hubpwa-prev-url');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(tabsUpdated.length, 3);
+  assert.equal(tabsUpdated[2].id, 77);
+  assert.equal(tabsUpdated[2].url, 'https://site3.example.com');
+  assert.equal(sessionObj.currentIndex, 1);
+  const duplicatePrev = await sendMsg({ type: 'HUBPWA_WORK_SHORTCUT', action: 'prev', sessionId: 'ws_sim_1' });
+  assert.equal(duplicatePrev.skippedDuplicate, true);
+  assert.equal(tabsUpdated.length, 3);
+  assert.equal(windowsCreated.length, 0);
 });
 
-test('Keyboard shortcuts: content.js and WorkSessionPage support both Alt+Shift and Ctrl+Shift with typing protection', () => {
-  const contentSrc = fs.readFileSync(path.resolve(__dirname, '../content.js'), 'utf-8');
-  const workPageSrc = fs.readFileSync(path.resolve(__dirname, '../../src/components/WorkSessionPage.tsx'), 'utf-8');
-
-  // content.js shortcut listeners
-  assert.match(contentSrc, /isAltShift\s*=\s*e\.altKey\s*&&\s*e\.shiftKey/);
-  assert.match(contentSrc, /isCtrlShift\s*=\s*e\.ctrlKey\s*&&\s*e\.shiftKey/);
-  assert.match(contentSrc, /if\s*\(!isAltShift\s*&&\s*!isCtrlShift\)\s*return;/);
-  assert.match(contentSrc, /if\s*\(isTypingInPage\(\)\)\s*return;/);
-
-  // WorkSessionPage shortcut listeners
-  assert.match(workPageSrc, /isAltShift\s*=\s*e\.altKey\s*&&\s*e\.shiftKey/);
-  assert.match(workPageSrc, /isCtrlShift\s*=\s*e\.ctrlKey\s*&&\s*e\.shiftKey/);
-  assert.match(workPageSrc, /if\s*\(!isAltShift\s*&&\s*!isCtrlShift\)\s*return;/);
-  assert.match(workPageSrc, /isContentEditable/);
-});

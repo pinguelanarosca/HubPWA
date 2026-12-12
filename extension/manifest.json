@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "HubPWA Helper (Navegação & Fila de Trabalho)",
-  "version": "1.0.0",
-  "description": "Extensão auxiliar do HubPWA: navegação sequencial em aba única, fila de trabalho, registro automático de acessos e HUD flutuante.",
+  "name": "HubPWA Helper (Navegação)",
+  "version": "1.0.1",
+  "description": "Navegação sequencial em aba única, registro de acessos, fila e HUD do HubPWA.",
   "permissions": [
     "tabs",
     "webNavigation",
@@ -22,7 +22,10 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
       "js": [
         "content.js"
       ],
@@ -33,27 +36,21 @@
   "commands": {
     "hubpwa-next-url": {
       "suggested_key": {
-        "default": "Alt+Shift+Right"
+        "default": "Ctrl+Shift+Right"
       },
-      "description": "Avançar para a próxima PWA na fila do HubPWA"
+      "description": "Avançar para a próxima URL na fila do HubPWA"
     },
     "hubpwa-prev-url": {
       "suggested_key": {
-        "default": "Alt+Shift+Left"
-      },
-      "description": "Voltar para a PWA anterior na fila do HubPWA"
-    },
-    "hubpwa-next-url-ctrl": {
-      "suggested_key": {
-        "default": "Ctrl+Shift+Right"
-      },
-      "description": "Avançar para a próxima PWA na fila (Ctrl+Shift)"
-    },
-    "hubpwa-prev-url-ctrl": {
-      "suggested_key": {
         "default": "Ctrl+Shift+Left"
       },
-      "description": "Voltar para a PWA anterior na fila (Ctrl+Shift)"
+      "description": "Voltar para a URL anterior na fila do HubPWA"
+    },
+    "hubpwa-reload-url": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Down"
+      },
+      "description": "Recarregar a página atual da sessão HubPWA"
     }
   }
 }
