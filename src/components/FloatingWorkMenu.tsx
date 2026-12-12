@@ -11,16 +11,11 @@ import {
   FolderPlus,
   Layers,
   List,
-  Monitor,
   Navigation,
   PowerOff,
   Save,
-  Shield,
-  SlidersHorizontal,
-  Smartphone,
   Snowflake,
   Sparkles,
-  Square,
   Star,
   Trash2,
   User,
@@ -30,7 +25,6 @@ import {
   DailyFlagKey,
   DailyFlagState,
   ExtensionConfig,
-  OrientationMode,
   PWAFolder,
   PWAItem,
   PWATemperature,
@@ -51,7 +45,7 @@ import { DAILY_FLAG_META } from './PWAFlagsControl';
 
 const FLOATING_POS_STORAGE_KEY = 'hubpwa_floating_menu_pos_v1';
 
-type MenuSectionKey = 'nav' | 'access' | 'edit' | 'folders' | 'org' | 'extension' | null;
+type MenuSectionKey = 'nav' | 'access' | 'edit' | 'folders' | 'org' | null;
 
 interface FloatingWorkMenuProps {
   session: WorkSession | null;
@@ -731,121 +725,6 @@ export const FloatingWorkMenu: React.FC<FloatingWorkMenuProps> = ({
               )}
             </div>
           )}
-
-          {/* 6. Orientação & Antipopup */}
-          <div>
-            <button
-              type="button"
-              data-testid="floating-menu-section-extension"
-              aria-expanded={openSection === 'extension'}
-              onClick={() => toggleSection('extension')}
-              className="w-full px-3 py-2 flex items-center justify-between gap-2 hover:bg-white/[0.05] text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2 font-medium text-neutral-100">
-                <Shield className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Orientação e Antipopup</span>
-              </span>
-              <ChevronRight className={`w-3.5 h-3.5 text-neutral-400 transition-transform ${openSection === 'extension' ? 'rotate-90' : ''}`} />
-            </button>
-            {openSection === 'extension' && (
-              <div className="px-3 pb-2.5 pt-1.5 space-y-2 bg-[#0c0d11]/60">
-                <div className="grid grid-cols-3 gap-1">
-                  {(
-                    [
-                      { mode: 'normal', label: 'Normal', Icon: Monitor },
-                      { mode: 'portrait', label: 'Retrato', Icon: Smartphone },
-                      { mode: 'landscape', label: 'Paisagem', Icon: Square },
-                    ] as const
-                  ).map(({ mode, label, Icon }) => {
-                    const active = extensionConfig.orientation.defaultMode === mode;
-                    return (
-                      <button
-                        key={mode}
-                        type="button"
-                        data-testid={`floating-menu-orient-${mode}`}
-                        onClick={() =>
-                          void onUpdateExtensionConfig({
-                            ...extensionConfig,
-                            orientation: { ...extensionConfig.orientation, defaultMode: mode as OrientationMode },
-                          })
-                        }
-                        className={`h-7 px-1.5 rounded border text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                          active
-                            ? 'bg-emerald-400 text-neutral-950 border-emerald-400 font-bold'
-                            : 'bg-[#1a1c24] border-white/[0.08] text-neutral-300 hover:text-white'
-                        }`}
-                      >
-                        <Icon className="w-3 h-3" />
-                        <span>{label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    data-testid="floating-menu-toggle-antipopup"
-                    onClick={() =>
-                      void onUpdateExtensionConfig({
-                        ...extensionConfig,
-                        antipopup: {
-                          ...extensionConfig.antipopup,
-                          paused: !extensionConfig.antipopup.paused,
-                        },
-                      })
-                    }
-                    className={`h-7 px-2 rounded border text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                      !extensionConfig.antipopup.paused && extensionConfig.antipopup.enabled
-                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                        : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                    }`}
-                  >
-                    <Shield className="w-3.5 h-3.5" />
-                    <span>
-                      {extensionConfig.antipopup.paused ? 'Pausado' : 'Antipopup Ativo'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void onUpdateExtensionConfig({
-                        ...extensionConfig,
-                        orientation: {
-                          ...extensionConfig.orientation,
-                          autoDetectPG: !extensionConfig.orientation.autoDetectPG,
-                        },
-                      })
-                    }
-                    className={`h-7 px-2 rounded border text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                      extensionConfig.orientation.autoDetectPG
-                        ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
-                        : 'bg-[#1a1c24] border-white/[0.08] text-neutral-400'
-                    }`}
-                  >
-                    <span>
-                      {extensionConfig.orientation.autoDetectPG ? 'Auto PG: Sim' : 'Auto PG: Não'}
-                    </span>
-                  </button>
-                </div>
-
-                {onOpenExtensionControls && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setExpanded(false);
-                      onOpenExtensionControls();
-                    }}
-                    className="w-full h-7 rounded bg-[#1a1c24] hover:bg-[#232632] border border-white/[0.08] text-neutral-200 text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Configurações Avançadas (Alt+Shift+O)</span>
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
         </section>
       )}
     </div>

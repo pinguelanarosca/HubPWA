@@ -13,18 +13,14 @@ import {
   Folder,
   FolderPlus,
   List,
-  Monitor,
   Pin,
   Play,
   PowerOff,
   RefreshCw,
   Save,
-  Shield,
   SlidersHorizontal,
-  Smartphone,
   Snowflake,
   Sparkles,
-  Square,
   Star,
   Trash2,
   User,
@@ -33,7 +29,6 @@ import {
   DailyFlagKey,
   DailyFlagState,
   ExtensionConfig,
-  OrientationMode,
   PWAFolder,
   PWAItem,
   PWATemperature,
@@ -113,7 +108,7 @@ interface WorkSessionPageProps {
   onBackToHub?: () => void;
 }
 
-type EditSectionKey = 'edit' | 'folders' | 'org' | 'access' | 'ext';
+type EditSectionKey = 'edit' | 'folders' | 'org' | 'access';
 
 export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
   sessionId,
@@ -807,10 +802,12 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
     }
   };
 
-  // Keyboard shortcuts inside Work Page: Alt+Shift+ArrowRight / Alt+Shift+ArrowLeft (ignored while typing)
+  // Keyboard shortcuts inside Work Page: Alt+Shift+ArrowRight/Left and Ctrl+Shift+ArrowRight/Left (ignored while typing)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.altKey || !e.shiftKey) return;
+      const isAltShift = e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey;
+      const isCtrlShift = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey;
+      if (!isAltShift && !isCtrlShift) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const tag = activeEl?.tagName?.toLowerCase();
       if (
@@ -1551,139 +1548,6 @@ export const WorkSessionPage: React.FC<WorkSessionPageProps> = ({
                   )}
                 </div>
               )}
-
-              {/* 5. Orientação e Antipopup */}
-              <div>
-                <button
-                  type="button"
-                  data-testid="ws-menu-section-ext"
-                  aria-expanded={openSection === 'ext'}
-                  onClick={() => toggleSection('ext')}
-                  className="w-full px-3 py-2 flex items-center justify-between hover:bg-white/[0.04] font-medium cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 text-neutral-100">
-                    <Shield className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Orientação e Antipopup</span>
-                  </span>
-                  <ChevronRight className={`w-3.5 h-3.5 text-neutral-400 transition-transform ${openSection === 'ext' ? 'rotate-90' : ''}`} />
-                </button>
-
-                {openSection === 'ext' && (
-                  <div className="px-3 pb-3 pt-1.5 space-y-2 bg-[#0a0c10]">
-                    <div className="grid grid-cols-3 gap-1">
-                      {(
-                        [
-                          { mode: 'normal', label: 'Normal', Icon: Monitor },
-                          { mode: 'portrait', label: 'Retrato', Icon: Smartphone },
-                          { mode: 'landscape', label: 'Paisagem', Icon: Square },
-                        ] as const
-                      ).map(({ mode, label, Icon }) => {
-                        const active = extConfig.orientation.defaultMode === mode;
-                        return (
-                          <button
-                            key={mode}
-                            type="button"
-                            data-testid={`ws-orient-${mode}`}
-                            onClick={() =>
-                              void handleUpdateExtensionConfig({
-                                ...extConfig,
-                                orientation: {
-                                  ...extConfig.orientation,
-                                  defaultMode: mode as OrientationMode,
-                                },
-                              })
-                            }
-                            className={`h-7 px-1.5 rounded border text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
-                              active
-                                ? 'bg-emerald-400 text-neutral-950 border-emerald-400 font-bold'
-                                : 'bg-[#141720] border-white/[0.1] text-neutral-300 hover:text-white'
-                            }`}
-                          >
-                            <Icon className="w-3 h-3" />
-                            <span>{label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-1">
-                      <button
-                        type="button"
-                        data-testid="ws-toggle-antipopup"
-                        onClick={() =>
-                          void handleUpdateExtensionConfig({
-                            ...extConfig,
-                            antipopup: {
-                              ...extConfig.antipopup,
-                              paused: !extConfig.antipopup.paused,
-                            },
-                          })
-                        }
-                        className={`h-7 px-1.5 rounded border text-[11px] font-medium flex items-center justify-center cursor-pointer ${
-                          !extConfig.antipopup.paused && extConfig.antipopup.enabled
-                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                            : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        }`}
-                      >
-                        {extConfig.antipopup.paused ? 'Pausado' : 'Antipopup'}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleUpdateExtensionConfig({
-                            ...extConfig,
-                            orientation: {
-                              ...extConfig.orientation,
-                              autoDetectPG: !extConfig.orientation.autoDetectPG,
-                            },
-                          })
-                        }
-                        className={`h-7 px-1.5 rounded border text-[11px] font-medium flex items-center justify-center cursor-pointer ${
-                          extConfig.orientation.autoDetectPG
-                            ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
-                            : 'bg-[#141720] border-white/[0.1] text-neutral-400'
-                        }`}
-                      >
-                        Auto PG
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleUpdateExtensionConfig({
-                            ...extConfig,
-                            orientation: {
-                              ...extConfig.orientation,
-                              touchEmulation: !extConfig.orientation.touchEmulation,
-                            },
-                          })
-                        }
-                        className={`h-7 px-1.5 rounded border text-[11px] font-medium flex items-center justify-center cursor-pointer ${
-                          extConfig.orientation.touchEmulation
-                            ? 'bg-violet-500/15 border-violet-500/40 text-violet-300'
-                            : 'bg-[#141720] border-white/[0.1] text-neutral-400'
-                        }`}
-                      >
-                        Touch
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      data-testid="work-session-ext-controls-btn"
-                      onClick={() => {
-                        setIsEditMenuOpen(false);
-                        onOpenExtensionControls();
-                      }}
-                      className="w-full h-7 rounded bg-[#141720] hover:bg-[#1d212e] border border-white/[0.1] text-neutral-200 text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Configurações Avançadas (Alt+Shift+O)</span>
-                    </button>
-                  </div>
-                )}
-              </div>
             </div>
           )}
         </div>

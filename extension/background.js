@@ -1,6 +1,4 @@
-/* global chrome, importScripts, HubPWAOrientationCore */
-importScripts('src/orientationCore.js');
-
+/* global chrome */
 (function () {
   'use strict';
 
@@ -11,7 +9,6 @@ importScripts('src/orientationCore.js');
   var STORAGE_HUD_EXPANDED_KEY = 'hubpwa_hud_expanded_v1';
   var STORAGE_HUD_POSITION_KEY = 'hubpwa_hud_position_v1';
 
-  var orientationMachine = new HubPWAOrientationCore.OrientationTabStateMachine();
   var operationQueue = Promise.resolve();
   var cachedHubOrigin = null;
   var activeSessionBinding = null;
@@ -198,46 +195,14 @@ importScripts('src/orientationCore.js');
   async function migrateLegacyStorageIfNeeded() {
     var rawAll = await storageGet(null);
     if (rawAll[STORAGE_CONFIG_KEY]) {
-      var existing = rawAll[STORAGE_CONFIG_KEY];
-      if (existing.orientation) {
-        orientationMachine.updateConfig(existing.orientation);
-      }
-      return existing;
+      return rawAll[STORAGE_CONFIG_KEY];
     }
-
-    var legacyRules = [];
-    if (Array.isArray(rawAll.manualRules)) legacyRules = legacyRules.concat(rawAll.manualRules);
-    if (Array.isArray(rawAll.antipopupRules)) legacyRules = legacyRules.concat(rawAll.antipopupRules);
-    if (Array.isArray(rawAll.domainRules)) legacyRules = legacyRules.concat(rawAll.domainRules);
-
     var migrated = {
       version: 1,
-      orientation: {
-        defaultMode: rawAll.orientationMode || 'normal',
-        touchEmulation: typeof rawAll.touchEmulation === 'boolean' ? rawAll.touchEmulation : true,
-        resizeWindow: typeof rawAll.resizeWindow === 'boolean' ? rawAll.resizeWindow : true,
-        autoDetectPG: typeof rawAll.autoDetectPG === 'boolean' ? rawAll.autoDetectPG : true,
-        portraitSize: rawAll.portraitSize || { width: 539, height: 993 },
-        landscapeSize: rawAll.landscapeSize || { width: 1180, height: 760 },
-      },
-      antipopup: {
-        enabled: typeof rawAll.antipopupEnabled === 'boolean' ? rawAll.antipopupEnabled : true,
-        paused: Boolean(rawAll.antipopupPaused),
-        pausedDomains: Array.isArray(rawAll.pausedDomains) ? rawAll.pausedDomains : [],
-        blockFrameworks: { vant: true, vue: true, ionic: true, genericOverlays: true },
-        preserveLegitimateModals: true,
-        preserveGameIframes: true,
-        showBlockedThumbnail: true,
-        thumbnailDurationMs: 4500,
-        domainRules: legacyRules,
-      },
       floatingMenuPosition: rawAll.floatingMenuPosition || { x: 24, y: 84 },
-      panelVisible: Boolean(rawAll.panelVisible),
       updatedAt: new Date().toISOString(),
     };
-
     await storageSet({ [STORAGE_CONFIG_KEY]: migrated });
-    orientationMachine.updateConfig(migrated.orientation);
     return migrated;
   }
 
@@ -246,105 +211,14 @@ importScripts('src/orientationCore.js');
     try {
       var remote = await hubFetch('/api/extension/config');
       if (remote && remote.config) {
-        var localRules = (localCfg.antipopup && localCfg.antipopup.domainRules) || [];
-        var remoteRules = (remote.config.antipopup && remote.config.antipopup.domainRules) || [];
-        var mergedRules = remoteRules.slice();
-        var seen = new Set(
-          mergedRules.map(function (r) {
-            return r.domain + '::' + r.selector;
-          })
-        );
-        for (var i = 0; i < localRules.length; i++) {
-          var lr = localRules[i];
-          if (!lr || !lr.domain || !lr.selector) continue;
-          var key = lr.domain + '::' + lr.selector;
-          if (!seen.has(key)) {
-            seen.add(key);
-            mergedRules.push(lr);
-          }
-        }
-
-        var nextCfg = Object.assign({}, remote.config, {
-          antipopup: Object.assign({}, remote.config.antipopup, {
-            domainRules: mergedRules,
-          }),
-        });
+        var nextCfg = Object.assign({}, localCfg, remote.config);
         await storageSet({ [STORAGE_CONFIG_KEY]: nextCfg });
-        orientationMachine.updateConfig(nextCfg.orientation);
-
-        if (mergedRules.length !== remoteRules.length) {
-          await hubFetch('/api/extension/config', {
-            method: 'PUT',
-            body: JSON.stringify({ config: nextCfg }),
-          }).catch(function () {});
-        }
         return nextCfg;
       }
     } catch (_err) {
       // Offline from Hub: keep local config
     }
     return localCfg;
-  }
-
-  async function applyTouchEmulationToMainWorld(tabId, enabled) {
-    if (!tabId || tabId < 0) return;
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId: tabId, allFrames: false },
-        world: 'MAIN',
-        args: [Boolean(enabled)],
-        func: function (shouldEmulate) {
-          try {
-            window.__HUBPWA_TOUCH_EMULATION__ = shouldEmulate;
-            if (!window.__HUBPWA_ORIG_TOUCH_DESC__) {
-              window.__HUBPWA_ORIG_TOUCH_DESC__ =
-                Object.getOwnPropertyDescriptor(Navigator.prototype, 'maxTouchPoints') || null;
-            }
-            Object.defineProperty(navigator, 'maxTouchPoints', {
-              configurable: true,
-              get: function () {
-                return shouldEmulate ? 5 : 0;
-              },
-            });
-            if (shouldEmulate && !('ontouchstart' in window)) {
-              window.ontouchstart = null;
-            }
-          } catch (_err) {}
-        },
-      });
-    } catch (_e) {}
-  }
-
-  async function applyTabOrientationEffects(tabId, evalResult) {
-    if (!tabId || !evalResult) return;
-    var state = evalResult.state;
-    await applyTouchEmulationToMainWorld(tabId, state.touchEmulation && state.effectiveMode !== 'normal');
-
-    if (evalResult.targetBounds) {
-      try {
-        var tab = await chrome.tabs.get(tabId);
-        if (tab && tab.windowId) {
-          await chrome.windows.update(tab.windowId, {
-            width: evalResult.targetBounds.width,
-            height: evalResult.targetBounds.height,
-            state: 'normal',
-          });
-        }
-      } catch (_err) {}
-    }
-
-    try {
-      chrome.tabs.sendMessage(
-        tabId,
-        {
-          type: 'HUBPWA_ORIENTATION_UPDATED',
-          tabState: state,
-        },
-        function () {
-          void chrome.runtime.lastError;
-        }
-      );
-    } catch (_err) {}
   }
 
   async function loadSavedBinding() {
@@ -1057,7 +931,6 @@ importScripts('src/orientationCore.js');
   }
 
   chrome.tabs.onRemoved.addListener(function (tabId) {
-    orientationMachine.removeTab(tabId);
     serialize(async function () {
       var binding = await loadSavedBinding();
       if (binding && binding.tabId === tabId) {
@@ -1070,22 +943,13 @@ importScripts('src/orientationCore.js');
   chrome.commands.onCommand.addListener(function (command) {
     serialize(async function () {
       var binding = await loadSavedBinding();
-      if (command === 'hubpwa-next-url' && binding && binding.sessionId) {
+      if ((command === 'hubpwa-next-url' || command === 'hubpwa-next-url-ctrl') && binding && binding.sessionId) {
         await navigateSessionInBoundTab(binding.sessionId, 'next', undefined, { fromShortcut: true });
         return;
       }
-      if (command === 'hubpwa-prev-url' && binding && binding.sessionId) {
+      if ((command === 'hubpwa-prev-url' || command === 'hubpwa-prev-url-ctrl') && binding && binding.sessionId) {
         await navigateSessionInBoundTab(binding.sessionId, 'prev', undefined, { fromShortcut: true });
         return;
-      }
-      if (command === 'hubpwa-toggle-panel') {
-        var tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        var activeTab = tabs && tabs[0];
-        if (activeTab && activeTab.id) {
-          chrome.tabs.sendMessage(activeTab.id, { type: 'HUBPWA_TOGGLE_PANEL' }, function () {
-            void chrome.runtime.lastError;
-          });
-        }
       }
     }).catch(function () {});
   });
@@ -1314,18 +1178,6 @@ importScripts('src/orientationCore.js');
             ? binding.sessionSnapshot
             : null;
 
-        var tabEval = tabId
-          ? orientationMachine.evaluateNavigation(tabId, {
-              url: msg.url || (sender.tab && sender.tab.url) || '',
-              title: msg.title || '',
-              iframeUrls: msg.iframeUrls || [],
-            })
-          : { state: orientationMachine.getTabState('default'), changed: false, targetBounds: null };
-
-        if (tabId && tabEval.changed) {
-          applyTabOrientationEffects(tabId, tabEval).catch(function () {});
-        }
-
         if (isControlledTab && binding.sessionId) {
           pushAsyncSessionMetadata(tabId, binding.sessionId).catch(function () {});
           ensureHubSseStream(binding.sessionId);
@@ -1346,7 +1198,6 @@ importScripts('src/orientationCore.js');
           hubState: null,
           profiles: [],
           iconDataUrl: '',
-          tabOrientation: tabEval.state,
         };
       }
 
@@ -1367,46 +1218,8 @@ importScripts('src/orientationCore.js');
         return { ok: true, data: endRes };
       }
 
-      if (msg.type === 'HUBPWA_SET_TAB_ORIENTATION' && tabId) {
-        var updatedState = orientationMachine.setTabMode(tabId, msg.mode, msg.touchEmulation);
-        var bounds = orientationMachine.config.resizeWindow
-          ? HubPWAOrientationCore.computeWindowBoundsForMode(
-              updatedState.effectiveMode,
-              orientationMachine.config
-            )
-          : null;
-        await applyTabOrientationEffects(tabId, { state: updatedState, targetBounds: bounds });
-        return { ok: true, tabOrientation: updatedState };
-      }
-
-      if (msg.type === 'HUBPWA_SET_TAB_TOUCH' && tabId) {
-        var tState = orientationMachine.setTabTouchEmulation(tabId, msg.enabled);
-        await applyTouchEmulationToMainWorld(tabId, tState.touchEmulation && tState.effectiveMode !== 'normal');
-        return { ok: true, tabOrientation: tState };
-      }
-
-      if (msg.type === 'HUBPWA_PG_SCAN' && tabId) {
-        var scanEval = orientationMachine.evaluateNavigation(tabId, {
-          url: msg.url,
-          title: msg.title,
-          iframeUrls: msg.iframeUrls || [],
-        });
-        if (scanEval.changed) {
-          await applyTabOrientationEffects(tabId, scanEval);
-        }
-        return { ok: true, tabOrientation: scanEval.state };
-      }
-
-      if (msg.type === 'HUBPWA_API_FETCH') {
-        var apiData = await hubFetch(msg.path, msg.options);
-        return { ok: true, data: apiData };
-      }
-
       if (msg.type === 'HUBPWA_SAVE_CONFIG' && msg.config) {
         await storageSet({ [STORAGE_CONFIG_KEY]: msg.config });
-        if (msg.config.orientation) {
-          orientationMachine.updateConfig(msg.config.orientation);
-        }
         var savedRes = await hubFetch('/api/extension/config', {
           method: 'PUT',
           body: JSON.stringify({ config: msg.config }),

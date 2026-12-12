@@ -1,4 +1,4 @@
-/* global chrome, HubPWAOrientationCore, HubPWAAntiPopupCore */
+/* global chrome */
 (function () {
   'use strict';
 
@@ -84,7 +84,7 @@
     return;
   }
 
-  // External site execution: Orientation + Antipopup + Auto-reinjected Futuristic Draggable/Collapsible HUD
+  // External site execution: Auto-reinjected Futuristic Draggable/Collapsible Vertical HUD
   var HOST_ID = 'hubpwa-ext-shadow-host';
   if (document.getElementById(HOST_ID)) return;
 
@@ -97,7 +97,6 @@
     config: null,
     session: null,
     lastError: '',
-    tabOrientation: { effectiveMode: 'normal', touchEmulation: true, autoRestoredForPG: false, providerFamily: 'lobby' },
     pwasMap: {},
     folders: [],
     groups: [],
@@ -106,18 +105,10 @@
     iconCache: {}, // rawIconUrl -> dataUrl
     menuExpanded: false,
     queueOpen: false,
-    panelVisible: false,
-    panelSection: null, // 'orientation' | 'antipopup' | null
-    pickerActive: false,
-    blockedCount: 0,
-    recentThumbnails: [],
     saveFeedback: '',
   };
 
   var renderGeneration = 0;
-  var undoStack = HubPWAAntiPopupCore.createUndoStack(30);
-  var hiddenNodesByUndoId = new Map();
-  var mutationTimer = null;
   var observer = null;
   var isDraggingHud = false;
   var isDraggingQueue = false;
@@ -243,7 +234,7 @@
     '.hp-in-field:focus { border-color: #2dd4bf; }',
     /* Vertical Section 5: Bottom Action Columns */
     '.hp-bottom-col { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }',
-    '.hp-icon-tools { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }',
+    '.hp-icon-tools { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }',
     '.hp-sq-btn { width: 100%; height: 28px; border-radius: 8px; background: rgba(11, 22, 26, 0.88); border: 1px solid rgba(45, 212, 191, 0.28); color: #cbd5e1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; font-size: 13px; font-weight: 700; }',
     '.hp-sq-btn:hover { border-color: #2dd4bf; color: #fff; background: rgba(18, 38, 44, 0.95); }',
     '.hp-sq-btn.is-active { border-color: #2dd4bf; color: #2dd4bf; background: rgba(20, 184, 166, 0.16); }',
@@ -290,20 +281,12 @@
     /* Feedback toast inside HUD */
     '.hp-hud-toast { margin-bottom: 5px; max-width: 292px; padding: 5px 10px; border-radius: 8px; background: rgba(8, 22, 24, 0.96); border: 1px solid rgba(45, 212, 191, 0.55); color: #99f6e4; font-size: 11px; font-weight: 600; box-shadow: 0 8px 20px rgba(0,0,0,0.6); }',
     '.hp-hud-toast.is-err { border-color: rgba(251, 191, 36, 0.6); color: #fde68a; }',
-    /* Orientation & Antipopup Panels + Thumbnails */
-    '.hp-panel { position: fixed; right: 16px; bottom: 20px; z-index: 2147483647; pointer-events: auto; width: 288px; max-width: calc(100vw - 24px); background: rgba(8, 16, 20, 0.96); backdrop-filter: blur(14px); border: 1.5px solid rgba(45, 212, 191, 0.55); border-radius: 12px; box-shadow: 0 18px 45px rgba(0,0,0,0.85); padding: 6px 0; font-size: 12px; color: #e5e5e5; }',
-    '.hp-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px 8px; border-bottom: 1px solid rgba(255,255,255,0.08); }',
-    '.hp-acc-btn { width: 100%; background: transparent; border: none; border-bottom: 1px solid rgba(255,255,255,0.06); color: #f5f5f5; padding: 8px 12px; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; cursor: pointer; text-align: left; }',
-    '.hp-acc-btn:hover { background: rgba(255,255,255,0.05); }',
-    '.hp-acc-body { padding: 8px 12px 10px; background: rgba(12,13,17,0.72); border-bottom: 1px solid rgba(255,255,255,0.06); }',
     '.hp-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }',
     '.hp-row:last-child { margin-bottom: 0; }',
     '.hp-btn { background: #132126; border: 1px solid rgba(45,212,191,0.3); color: #e2e8f0; border-radius: 6px; padding: 0 9px; height: 26px; font-size: 11px; cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }',
     '.hp-btn:hover { background: #1a3038; color: #fff; border-color: #2dd4bf; }',
     '.hp-btn-primary { background: #2dd4bf; color: #042f2e; border-color: #2dd4bf; font-weight: 700; }',
     '.hp-btn-danger { background: rgba(244,63,94,0.16); border-color: rgba(244,63,94,0.42); color: #fda4af; }',
-    '.hp-thumbs { position: fixed; left: 16px; bottom: 16px; pointer-events: auto; display: flex; flex-direction: column; gap: 6px; max-width: 260px; }',
-    '.hp-thumb { background: rgba(17,19,25,0.95); border: 1px solid rgba(244,63,94,0.45); border-radius: 8px; padding: 7px 9px; font-size: 11px; display: flex; align-items: center; justify-content: space-between; gap: 8px; box-shadow: 0 8px 20px rgba(0,0,0,0.55); }',
   ].join('\n');
   shadow.appendChild(styleEl);
 
@@ -528,245 +511,7 @@
     renderUI();
   }
 
-  function collectElementDescriptor(el) {
-    if (!el || el.nodeType !== 1) return null;
-    if (el.id === HOST_ID || shadowHost.contains(el)) {
-      return { isHubPwaElement: true };
-    }
-    var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
-    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-    var zIndex = cs ? parseInt(cs.zIndex, 10) || 0 : 0;
-    var position = cs ? cs.position : '';
-    var tagName = el.tagName ? el.tagName.toLowerCase() : '';
-    var className = typeof el.className === 'string' ? el.className : '';
-    var text = (el.innerText || el.textContent || '').slice(0, 600);
-    var iframeEl = tagName === 'iframe' ? el : el.querySelector && el.querySelector('iframe');
-    var iframeSrc = iframeEl ? iframeEl.getAttribute('src') || '' : '';
-    var hasPassword = Boolean(el.querySelector && el.querySelector('input[type="password"]'));
-    var inputCount = el.querySelectorAll ? el.querySelectorAll('input, textarea, select').length : 0;
-    var hasForm = tagName === 'form' || Boolean(el.querySelector && el.querySelector('form'));
-    var hasCloseButton = Boolean(
-      el.querySelector &&
-        el.querySelector('[class*="close"], [aria-label*="close" i], [aria-label*="fechar" i], .van-popup__close-icon, .el-dialog__close')
-    );
-    var hasImageBanner = Boolean(el.querySelector && el.querySelector('img'));
-    var hasVueAttr = Array.prototype.some.call(el.attributes || [], function (attr) {
-      return attr.name.indexOf('data-v-') === 0;
-    });
 
-    var matchedSelectors = [];
-    var rules = (state.config && state.config.antipopup && state.config.antipopup.domainRules) || [];
-    for (var i = 0; i < rules.length; i++) {
-      try {
-        if (rules[i].selector && el.matches && el.matches(rules[i].selector)) {
-          matchedSelectors.push(rules[i].selector);
-        }
-      } catch (_e) {}
-    }
-
-    return {
-      tagName: tagName,
-      id: el.id || '',
-      className: className,
-      text: text,
-      ariaLabel: el.getAttribute('aria-label') || '',
-      role: el.getAttribute('role') || '',
-      iframeSrc: iframeSrc,
-      containsGameIframe: Boolean(iframeEl),
-      isGameIframe: tagName === 'iframe',
-      width: rect.width,
-      height: rect.height,
-      zIndex: zIndex,
-      isFixedOrSticky: position === 'fixed' || position === 'sticky',
-      isBackdrop: /(?:overlay|backdrop|mask)/i.test(className) || tagName === 'ion-backdrop',
-      hasForm: hasForm,
-      hasPasswordInput: hasPassword,
-      inputCount: inputCount,
-      hasCloseButton: hasCloseButton,
-      hasImageBanner: hasImageBanner,
-      hasVueAttr: hasVueAttr,
-      matchedSelectors: matchedSelectors,
-    };
-  }
-
-  function hideAdNodeWithUndo(el, decision) {
-    if (!el || el.getAttribute('data-hubpwa-blocked') === '1') return;
-    var prevDisplay = el.style.display;
-    el.setAttribute('data-hubpwa-blocked', '1');
-    el.style.setProperty('display', 'none', 'important');
-
-    var relatedNodes = [el];
-    if (decision.removeAssociatedBackdrop && el.previousElementSibling) {
-      var prevDesc = collectElementDescriptor(el.previousElementSibling);
-      if (prevDesc && prevDesc.isBackdrop && !HubPWAAntiPopupCore.shouldProtectElement(prevDesc, state.config)) {
-        el.previousElementSibling.setAttribute('data-hubpwa-blocked', '1');
-        relatedNodes.push(el.previousElementSibling);
-        el.previousElementSibling.style.setProperty('display', 'none', 'important');
-      }
-    }
-
-    var undoId = 'undo_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-    var previewImg = el.querySelector && el.querySelector('img');
-    var entry = {
-      id: undoId,
-      reason: decision.reason,
-      framework: decision.framework,
-      label: (el.innerText || el.className || el.tagName || 'Anúncio').trim().slice(0, 46),
-      thumbnailSrc: previewImg ? previewImg.src : '',
-      createdAt: Date.now(),
-    };
-
-    hiddenNodesByUndoId.set(
-      undoId,
-      relatedNodes.map(function (node) {
-        return { node: node, prevDisplay: node === el ? prevDisplay : '' };
-      })
-    );
-    undoStack.push(entry);
-    state.blockedCount += 1;
-
-    if (!state.config || !state.config.antipopup || state.config.antipopup.showBlockedThumbnail !== false) {
-      state.recentThumbnails.unshift(entry);
-      if (state.recentThumbnails.length > 3) state.recentThumbnails.length = 3;
-      var duration = (state.config && state.config.antipopup && state.config.antipopup.thumbnailDurationMs) || 4500;
-      setTimeout(function () {
-        state.recentThumbnails = state.recentThumbnails.filter(function (t) {
-          return t.id !== undoId;
-        });
-        renderUI();
-      }, duration);
-    }
-    renderUI();
-  }
-
-  function restoreBlockedAd(undoId) {
-    var entry = undoId ? undoStack.popById(undoId) : undoStack.pop();
-    if (!entry) return;
-    var records = hiddenNodesByUndoId.get(entry.id) || [];
-    records.forEach(function (rec) {
-      if (rec.node && rec.node.isConnected) {
-        rec.node.removeAttribute('data-hubpwa-blocked');
-        if (rec.prevDisplay) rec.node.style.display = rec.prevDisplay;
-        else rec.node.style.removeProperty('display');
-      }
-    });
-    hiddenNodesByUndoId.delete(entry.id);
-    state.recentThumbnails = state.recentThumbnails.filter(function (t) {
-      return t.id !== entry.id;
-    });
-    renderUI();
-  }
-
-  function scanAndFilterPopups() {
-    if (!state.config || !document.body) return;
-    var domain = location.hostname;
-    if (HubPWAAntiPopupCore.isDomainPaused(domain, state.config)) return;
-
-    var selectors = [
-      '.van-popup',
-      '.van-overlay',
-      '.van-dialog',
-      '.v-dialog__content',
-      '.v-overlay',
-      '.el-dialog__wrapper',
-      '.el-overlay',
-      '.q-dialog',
-      'ion-modal',
-      'ion-alert',
-      'ion-backdrop',
-      '[role="dialog"]',
-      '[class*="popup"]',
-      '[class*="modal"]',
-      '[class*="overlay"]',
-    ];
-    var rules = (state.config.antipopup && state.config.antipopup.domainRules) || [];
-    for (var r = 0; r < rules.length; r++) {
-      if (rules[r].enabled !== false && HubPWAAntiPopupCore.normalizeDomain(rules[r].domain) === HubPWAAntiPopupCore.normalizeDomain(domain)) {
-        selectors.push(rules[r].selector);
-      }
-    }
-
-    var seen = new Set();
-    selectors.forEach(function (sel) {
-      try {
-        var found = document.querySelectorAll(sel);
-        for (var i = 0; i < found.length; i++) {
-          var el = found[i];
-          if (seen.has(el) || el.getAttribute('data-hubpwa-blocked') === '1') continue;
-          seen.add(el);
-          var desc = collectElementDescriptor(el);
-          var decision = HubPWAAntiPopupCore.classifyPopupCandidate(desc, domain, state.config);
-          if (decision.block) {
-            hideAdNodeWithUndo(el, decision);
-          }
-        }
-      } catch (_e) {}
-    });
-  }
-
-  var lastContextSignature = '';
-
-  function reportProviderContext() {
-    var iframes = Array.prototype.map.call(document.querySelectorAll('iframe'), function (f) {
-      return f.getAttribute('src') || '';
-    });
-    var sig = location.href + '::' + document.title + '::' + iframes.join('|');
-    if (sig === lastContextSignature) return;
-    lastContextSignature = sig;
-    sendBg({
-      type: 'HUBPWA_PG_SCAN',
-      url: location.href,
-      title: document.title,
-      iframeUrls: iframes,
-    }).then(function (res) {
-      if (res && res.tabOrientation) {
-        state.tabOrientation = res.tabOrientation;
-        if (!isDraggingHud && !isDraggingQueue) renderUI();
-      }
-    });
-  }
-
-  function startPickerMode() {
-    state.pickerActive = true;
-    renderUI();
-    function onClick(e) {
-      if (shadowHost.contains(e.target)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      document.removeEventListener('click', onClick, true);
-      state.pickerActive = false;
-
-      var desc = collectElementDescriptor(e.target);
-      if (desc && !HubPWAAntiPopupCore.shouldProtectElement(desc, state.config)) {
-        var selector = HubPWAAntiPopupCore.buildCssSelectorForElement(desc);
-        var domain = HubPWAAntiPopupCore.normalizeDomain(location.hostname);
-        if (selector && domain && state.config) {
-          var nextRules = (state.config.antipopup.domainRules || []).concat([
-            {
-              id: 'rule_' + Date.now(),
-              domain: domain,
-              selector: selector,
-              label: desc.text ? desc.text.slice(0, 28) : selector,
-              enabled: true,
-              createdAt: new Date().toISOString(),
-            },
-          ]);
-          state.config = Object.assign({}, state.config, {
-            antipopup: Object.assign({}, state.config.antipopup, { domainRules: nextRules }),
-          });
-          sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config });
-          hideAdNodeWithUndo(e.target, {
-            block: true,
-            reason: 'manual:' + selector,
-            framework: 'rule',
-            removeAssociatedBackdrop: true,
-          });
-        }
-      }
-      renderUI();
-    }
-    document.addEventListener('click', onClick, true);
-  }
 
   function showSaveMessage(msg) {
     state.saveFeedback = msg;
@@ -1377,10 +1122,6 @@
         cardWrap.className = 'hp-card-wrap';
         cardWrap.setAttribute('data-testid', 'work-session-persistent-topbar');
 
-        var paused = Boolean(state.config && state.config.antipopup && state.config.antipopup.paused);
-        var autoPG = Boolean(state.config && state.config.orientation && state.config.orientation.autoDetectPG);
-        var orientMode = (state.tabOrientation && state.tabOrientation.effectiveMode) || 'normal';
-
         cardWrap.innerHTML =
           '<div class="hp-notch-row">' +
           '<div class="hp-brand-tab" data-drag-hud="1" title="Arrastar HUD">' +
@@ -1534,23 +1275,6 @@
               '<button type="button" class="hp-btn" data-act="refresh-icon">Atualizar Ícone</button>' +
               '<button type="button" class="hp-btn" data-act="list">Listagem Completa</button>' +
               '<button type="button" class="hp-btn hp-btn-primary" data-act="save-pwa">Salvar Dados</button>' +
-              '</div>' +
-              '<div class="hp-row">' +
-              '<button type="button" class="hp-btn ' +
-              (orientMode === 'normal' ? 'hp-btn-primary' : '') +
-              '" data-orient="normal">Normal</button>' +
-              '<button type="button" class="hp-btn ' +
-              (orientMode === 'portrait' ? 'hp-btn-primary' : '') +
-              '" data-orient="portrait">Retrato</button>' +
-              '<button type="button" class="hp-btn ' +
-              (orientMode === 'landscape' ? 'hp-btn-primary' : '') +
-              '" data-orient="landscape">Paisagem</button>' +
-              '<button type="button" class="hp-btn" data-act="toggle-pause">' +
-              (paused ? 'Retomar AntiPopup' : 'Pausar AntiPopup') +
-              '</button>' +
-              '<button type="button" class="hp-btn" data-act="toggle-autopg">' +
-              (autoPG ? 'Auto PG ✓' : 'Auto PG') +
-              '</button>' +
               '</div></div>'
             : '') +
           /* Vertical Block 5: Bottom Tools + Fail/End Columns */
@@ -1574,9 +1298,6 @@
           '" data-act="toggle-queue" title="Fila de Execução (reordenar)">' +
           SVG_QUEUE +
           '</button>' +
-          '<button type="button" class="hp-sq-btn' +
-          (state.panelVisible ? ' is-active' : '') +
-          '" data-act="toggle-panel" title="Orientação e Antipopup (Alt+Shift+O)">•••</button>' +
           '</div>' +
           '<div class="hp-state-actions">' +
           '<button type="button" class="hp-fail-btn" data-act="fail-nav">' +
@@ -1598,7 +1319,6 @@
           var act = btn.getAttribute('data-act');
           var fk = btn.getAttribute('data-flag');
           var ratingAttr = btn.getAttribute('data-rating');
-          var orient = btn.getAttribute('data-orient');
 
           if (fk) {
             cycleDailyFlag(pwaData, fk);
@@ -1618,9 +1338,6 @@
             renderUI();
           } else if (act === 'toggle-queue') {
             state.queueOpen = !state.queueOpen;
-            renderUI();
-          } else if (act === 'toggle-panel') {
-            state.panelVisible = !state.panelVisible;
             renderUI();
           } else if (act === 'toggle-access') {
             void patchCurrentPWA({ toggleAccessedToday: true }, 'Status atualizado.');
@@ -1728,24 +1445,6 @@
               state.lastError = '';
               renderUI();
             });
-          } else if (act === 'toggle-pause' && state.config) {
-            state.config.antipopup.paused = !state.config.antipopup.paused;
-            sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config }).then(function () {
-              if (!state.config.antipopup.paused) scanAndFilterPopups();
-              renderUI();
-            });
-          } else if (act === 'toggle-autopg' && state.config) {
-            state.config.orientation.autoDetectPG = !state.config.orientation.autoDetectPG;
-            sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config }).then(function () {
-              renderUI();
-            });
-          } else if (orient) {
-            sendBg({ type: 'HUBPWA_SET_TAB_ORIENTATION', mode: orient }).then(function (r) {
-              if (r && r.tabOrientation) {
-                state.tabOrientation = r.tabOrientation;
-                renderUI();
-              }
-            });
           }
         });
 
@@ -1826,117 +1525,6 @@
       shell.style.left = postClamp.x + 'px';
       shell.style.top = postClamp.y + 'px';
     }
-
-    // In-page Orientation & Antipopup Panel (Alt+Shift+O or •••)
-    if (state.panelVisible) {
-      var panel = document.createElement('div');
-      panel.className = 'hp-panel';
-      if (state.session && state.isControlledTab) {
-        var panelAnchor = uiRoot.querySelector('.hp-card-wrap, .hp-capsule') || uiRoot.querySelector('.hp-hud-shell');
-        if (panelAnchor) {
-          var hRect = panelAnchor.getBoundingClientRect();
-          var pVw = window.innerWidth || 1200;
-          var panelW = 288;
-          var placeLeft = hRect.left > pVw * 0.42;
-          var targetX = placeLeft
-            ? Math.max(8, Math.round(hRect.left - panelW - 10))
-            : Math.min(pVw - panelW - 8, Math.round(hRect.right + 10));
-          panel.style.left = targetX + 'px';
-          panel.style.right = 'auto';
-          panel.style.bottom = '20px';
-        }
-      }
-      var isPaused = Boolean(state.config && state.config.antipopup && state.config.antipopup.paused);
-      panel.innerHTML =
-        '<div class="hp-head"><strong>Orientação &amp; Antipopup</strong>' +
-        '<button type="button" class="hp-btn" data-p="close">Ocultar</button></div>' +
-        '<button type="button" class="hp-acc-btn" data-psec="orientation"><span>Orientação (' + escapeHtml(state.tabOrientation.effectiveMode) + ')</span><span>' + (state.panelSection === 'orientation' ? '▾' : '▸') + '</span></button>' +
-        (state.panelSection === 'orientation'
-          ? '<div class="hp-acc-body"><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="flex:1;justify-content:center;" data-po="normal">Normal</button>' +
-            '<button type="button" class="hp-btn" style="flex:1;justify-content:center;" data-po="portrait">Retrato</button>' +
-            '<button type="button" class="hp-btn" style="flex:1;justify-content:center;" data-po="landscape">Paisagem</button>' +
-            '</div><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="width:100%;justify-content:center;" data-p="touch">' +
-            (state.tabOrientation.touchEmulation ? 'Toque: Ativo' : 'Toque: Desativado') + '</button>' +
-            '</div></div>'
-          : '') +
-        '<button type="button" class="hp-acc-btn" data-psec="antipopup"><span>Antipopup (' + (isPaused ? 'Pausado' : 'Ativo') + ')</span><span>' + (state.panelSection === 'antipopup' ? '▾' : '▸') + '</span></button>' +
-        (state.panelSection === 'antipopup'
-          ? '<div class="hp-acc-body"><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="flex:1;justify-content:center;" data-p="pause">' + (isPaused ? 'Retomar' : 'Pausar') + '</button>' +
-            '<button type="button" class="hp-btn" style="flex:1;justify-content:center;" data-p="undo">Desfazer (' + undoStack.size() + ')</button>' +
-            '</div><div class="hp-row">' +
-            '<button type="button" class="hp-btn" style="width:100%;justify-content:center;" data-p="pick">' +
-            (state.pickerActive ? 'Clique no anúncio na página...' : 'Selecionar anúncio manualmente') + '</button>' +
-            '</div></div>'
-          : '');
-
-      panel.addEventListener('click', function (ev) {
-        var btn = ev.target && ev.target.closest('button');
-        if (!btn) return;
-        var psec = btn.getAttribute('data-psec');
-        var pAct = btn.getAttribute('data-p');
-        var pOrient = btn.getAttribute('data-po');
-        if (psec) {
-          state.panelSection = state.panelSection === psec ? null : psec;
-          renderUI();
-        } else if (pAct === 'close') {
-          state.panelVisible = false;
-          renderUI();
-        } else if (pOrient) {
-          sendBg({ type: 'HUBPWA_SET_TAB_ORIENTATION', mode: pOrient }).then(function (r) {
-            if (r && r.tabOrientation) {
-              state.tabOrientation = r.tabOrientation;
-              renderUI();
-            }
-          });
-        } else if (pAct === 'touch') {
-          sendBg({ type: 'HUBPWA_SET_TAB_TOUCH', enabled: !state.tabOrientation.touchEmulation }).then(function (r) {
-            if (r && r.tabOrientation) {
-              state.tabOrientation = r.tabOrientation;
-              renderUI();
-            }
-          });
-        } else if (pAct === 'pause' && state.config) {
-          state.config.antipopup.paused = !state.config.antipopup.paused;
-          sendBg({ type: 'HUBPWA_SAVE_CONFIG', config: state.config }).then(function () {
-            if (!state.config.antipopup.paused) scanAndFilterPopups();
-            renderUI();
-          });
-        } else if (pAct === 'pick') {
-          startPickerMode();
-        } else if (pAct === 'undo') {
-          restoreBlockedAd();
-        }
-      });
-
-      uiRoot.appendChild(panel);
-    }
-
-    // Temporary Blocked-Ad Thumbnails with Restore button
-    if (state.recentThumbnails.length > 0) {
-      var thumbs = document.createElement('div');
-      thumbs.className = 'hp-thumbs';
-      state.recentThumbnails.forEach(function (entry) {
-        var item = document.createElement('div');
-        item.className = 'hp-thumb';
-        item.innerHTML =
-          '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Bloqueado: ' +
-          escapeHtml(entry.label) +
-          '</span>';
-        var rBtn = document.createElement('button');
-        rBtn.type = 'button';
-        rBtn.className = 'hp-btn hp-btn-primary';
-        rBtn.textContent = 'Restaurar';
-        rBtn.addEventListener('click', function () {
-          restoreBlockedAd(entry.id);
-        });
-        item.appendChild(rBtn);
-        thumbs.appendChild(item);
-      });
-      uiRoot.appendChild(thumbs);
-    }
   }
 
   async function refreshBootstrap() {
@@ -1962,11 +1550,8 @@
       if (res.hubState) applyHubStatePayload(res.hubState);
       if (Array.isArray(res.profiles) && res.profiles.length > 0) state.profiles = res.profiles;
       if (res.iconDataUrl) state.iconDataUrl = res.iconDataUrl;
-      state.panelVisible = Boolean(res.config && res.config.panelVisible);
-      if (res.tabOrientation) state.tabOrientation = res.tabOrientation;
     }
     renderUI();
-    scanAndFilterPopups();
   }
 
   document.addEventListener('fullscreenchange', function () {
@@ -1978,21 +1563,23 @@
   });
 
   // Keyboard shortcuts fallback inside content pages (skipping when user is typing in any input)
-  window.addEventListener('keydown', function (e) {
-    if (!e.altKey || !e.shiftKey) return;
-    if (isTypingInPage()) return;
-    if (e.key === 'O' || e.key === 'o') {
-      e.preventDefault();
-      state.panelVisible = !state.panelVisible;
-      renderUI();
-    } else if (e.key === 'ArrowRight' && state.session && state.isControlledTab) {
-      e.preventDefault();
-      handleNavAction('next');
-    } else if (e.key === 'ArrowLeft' && state.session && state.isControlledTab) {
-      e.preventDefault();
-      handleNavAction('prev');
-    }
-  });
+  window.addEventListener(
+    'keydown',
+    function (e) {
+      var isAltShift = e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey;
+      var isCtrlShift = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey;
+      if (!isAltShift && !isCtrlShift) return;
+      if (isTypingInPage()) return;
+      if (e.key === 'ArrowRight' && state.session && state.isControlledTab) {
+        e.preventDefault();
+        handleNavAction('next');
+      } else if (e.key === 'ArrowLeft' && state.session && state.isControlledTab) {
+        e.preventDefault();
+        handleNavAction('prev');
+      }
+    },
+    true
+  );
 
   if (chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener(function (changes, area) {
@@ -2037,13 +1624,7 @@
 
   chrome.runtime.onMessage.addListener(function (msg) {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'HUBPWA_TOGGLE_PANEL') {
-      state.panelVisible = !state.panelVisible;
-      renderUI();
-    } else if (msg.type === 'HUBPWA_ORIENTATION_UPDATED' && msg.tabState) {
-      state.tabOrientation = msg.tabState;
-      renderUI();
-    } else if (msg.type === 'HUBPWA_METADATA_READY') {
+    if (msg.type === 'HUBPWA_METADATA_READY') {
       if (msg.session) state.session = msg.session;
       if (msg.itemsMeta && typeof msg.itemsMeta === 'object') {
         state.pwasMap = Object.assign({}, state.pwasMap, msg.itemsMeta);
@@ -2084,11 +1665,6 @@
       ensureShadowHostMounted();
       renderUI();
     }
-    if (mutationTimer) clearTimeout(mutationTimer);
-    mutationTimer = setTimeout(function () {
-      scanAndFilterPopups();
-      reportProviderContext();
-    }, 220);
   });
 
   if (document.body) {
@@ -2098,7 +1674,6 @@
       ensureShadowHostMounted();
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
-        scanAndFilterPopups();
       }
       renderUI();
     });

@@ -429,7 +429,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                       className="w-full text-left px-3 py-1.5 hover:bg-white/[0.05] hover:text-emerald-300 flex items-center gap-2 cursor-pointer transition-colors"
                     >
                       <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <span>Orientação & Antipopup</span>
+                      <span>Extensão & Atalhos</span>
                     </button>
                   </>
                 )}

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "HubPWA Helper (Navegação, Orientação & Antipopup)",
+  "name": "HubPWA Helper (Navegação & Fila de Trabalho)",
   "version": "1.0.0",
-  "description": "Extensão auxiliar unificada do HubPWA: navegação sequencial em aba única, registro automático de acessos, orientação de tela com detecção PG, antipopup seletivo e menu flutuante persistente.",
+  "description": "Extensão auxiliar do HubPWA: navegação sequencial em aba única, fila de trabalho, registro automático de acessos e HUD flutuante.",
   "permissions": [
     "tabs",
     "webNavigation",
@@ -24,8 +24,6 @@
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": [
-        "src/orientationCore.js",
-        "src/antipopupCore.js",
         "content.js"
       ],
       "run_at": "document_start",
@@ -37,19 +35,25 @@
       "suggested_key": {
         "default": "Alt+Shift+Right"
       },
-      "description": "Avançar para a próxima URL na fila do HubPWA"
+      "description": "Avançar para a próxima PWA na fila do HubPWA"
     },
     "hubpwa-prev-url": {
       "suggested_key": {
         "default": "Alt+Shift+Left"
       },
-      "description": "Voltar para a URL anterior na fila do HubPWA"
+      "description": "Voltar para a PWA anterior na fila do HubPWA"
     },
-    "hubpwa-toggle-panel": {
+    "hubpwa-next-url-ctrl": {
       "suggested_key": {
-        "default": "Alt+Shift+O"
+        "default": "Ctrl+Shift+Right"
       },
-      "description": "Mostrar ou ocultar painel de Orientação e Antipopup"
+      "description": "Avançar para a próxima PWA na fila (Ctrl+Shift)"
+    },
+    "hubpwa-prev-url-ctrl": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Left"
+      },
+      "description": "Voltar para a PWA anterior na fila (Ctrl+Shift)"
     }
   }
 }
