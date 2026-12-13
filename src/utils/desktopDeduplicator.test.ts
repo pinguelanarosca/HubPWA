@@ -30,13 +30,29 @@ describe('desktopDeduplicator - Platform Consolidation & Profile 5 Priority', ()
     assert.equal(u1, u2);
   });
 
-  it('detects Profile 5 across profileDirectory, execLine, desktopPath, and filename', () => {
+  it('detects Profile 5 across profileDirectory, execLine (including escaped/whole-quoted), desktopPath, and filename', () => {
     assert.equal(isItemProfile5({ profileDirectory: 'Profile 5' }), true);
     assert.equal(isItemProfile5({ profileDirectory: 'Profile_5' }), true);
     assert.equal(isItemProfile5({ execLine: 'google-chrome --profile-directory="Profile 5" --app-id=xyz' }), true);
+    assert.equal(isItemProfile5({ execLine: 'google-chrome --profile-directory=Profile\\ 5 --app-id=xyz' }), true);
+    assert.equal(isItemProfile5({ execLine: 'google-chrome "--profile-directory=Profile 5" --app-id=xyz' }), true);
+    assert.equal(isItemProfile5({ execLine: 'google-chrome --profile-directory=Profile 5 --app=https://x.com' }), true);
     assert.equal(isItemProfile5({ desktopPath: '/home/user/.local/share/applications/chrome-xyz-Profile_5.desktop' }), true);
+    assert.equal(isItemProfile5({ profileDirectory: 'Profile' }), false);
     assert.equal(isItemProfile5({ profileDirectory: 'Profile 1' }), false);
     assert.equal(isItemProfile5({ profileDirectory: 'Default' }), false);
+
+    const { items } = deduplicateDesktopApps([
+      makeApp({
+        name: 'Corrupted P5',
+        url: 'https://corruptedp5.example.com',
+        desktopFileName: 'chrome-corr-Profile_5.desktop',
+        execLine: 'google-chrome --profile-directory=Profile\\ 5 --app-id=corr',
+        profileDirectory: 'Profile\\',
+      }),
+    ]);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].profileDirectory, 'Profile 5');
   });
 
   it('guarantees ABSOLUTE PRIORITY to Profile 5 when platform exists in multiple profiles', () => {

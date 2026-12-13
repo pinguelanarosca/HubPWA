@@ -972,6 +972,59 @@ export interface ChromeProfileDisplay {
 }
 
 /**
+ * Extracts and normalizes `--profile-directory` from a Chrome Exec command line,
+ * handling double/single-quoted values, whole-flag quotes ("--profile-directory=Profile 5"),
+ * shell-escaped spaces (Profile\ 5), and unquoted "Profile 5" before flags/EOL.
+ */
+export function extractProfileDirectoryFromExecLine(execLine?: string | null): string | undefined {
+  if (!execLine || typeof execLine !== 'string') return undefined;
+
+  const wholeQuoted = execLine.match(
+    /(?:^|\s)(?:"--profile-directory=([^"]+)"|'--profile-directory=([^']+)')/i
+  );
+  if (wholeQuoted) {
+    const val = (wholeQuoted[1] || wholeQuoted[2] || '').replace(/\\ /g, ' ').trim();
+    const normalized = val ? normalizeChromeProfileInput(val) : '';
+    if (normalized) return normalized;
+  }
+
+  const valQuoted = execLine.match(/--profile-directory=(?:"([^"]+)"|'([^']+)')/i);
+  if (valQuoted) {
+    const val = (valQuoted[1] || valQuoted[2] || '').replace(/\\ /g, ' ').trim();
+    const normalized = val ? normalizeChromeProfileInput(val) : '';
+    if (normalized) return normalized;
+  }
+
+  const unquoted = execLine.match(/--profile-directory=((?:\\.|[^\s"'])+)(.*)$/i);
+  if (unquoted) {
+    let raw = unquoted[1].replace(/\\(.)/g, '$1').trim();
+    const rest = unquoted[2] || '';
+    if (/^(?:profile|perfil)$/i.test(raw)) {
+      const numAfterSpace = rest.match(/^\s+(\d+)(?=\s|$|["'])/);
+      if (numAfterSpace) {
+        raw = `${raw} ${numAfterSpace[1]}`;
+      }
+    }
+    const normalized = normalizeChromeProfileInput(raw);
+    if (normalized) return normalized;
+  }
+
+  return undefined;
+}
+
+/**
+ * Replaces `--profile-directory=...` cleanly across quoted, shell-escaped, and unquoted Chrome Exec forms.
+ */
+export function replaceProfileDirectoryFlag(execLine: string, targetProfile: string): string {
+  const safeTarget = normalizeChromeProfileInput(targetProfile) || targetProfile.trim();
+  const replacement = `--profile-directory="${safeTarget}"`;
+  return execLine.replace(
+    /"--profile-directory=[^"]*"|'--profile-directory=[^']*'|--profile-directory=(?:"[^"]*"|'[^']*'|(?:profile|perfil)\s+\d+|(?:\\.|[^\s"'])+)/i,
+    replacement
+  );
+}
+
+/**
  * Extracts Chrome profile directory from explicit field, Chrome Exec command line, or filename/path.
  */
 export function extractChromeProfileDirectory(item: {
@@ -983,18 +1036,16 @@ export function extractChromeProfileDirectory(item: {
   if (!item) return undefined;
 
   if (item.profileDirectory && item.profileDirectory.trim()) {
-    return item.profileDirectory.trim();
+    const normalized = normalizeChromeProfileInput(item.profileDirectory);
+    if (normalized) return normalized;
   }
 
-  if (item.execLine) {
-    const execMatch = item.execLine.match(/--profile-directory=(?:["']([^"']+)["']|([^\s"']+))/i);
-    const extracted = (execMatch?.[1] || execMatch?.[2] || '').trim();
-    if (extracted) return extracted;
-  }
+  const fromExec = extractProfileDirectoryFromExecLine(item.execLine);
+  if (fromExec) return fromExec;
 
   const fileCandidates = [item.rawFileName, item.desktopPath].filter(Boolean) as string[];
   for (const candidate of fileCandidates) {
-    const fnMatch = candidate.match(/Profile[_\s]?(\d+)|(Default)/i);
+    const fnMatch = candidate.match(/Profile[_\s-]?(\d+)|(Default)/i);
     if (fnMatch) {
       if (fnMatch[2]) return 'Default';
       if (fnMatch[1]) return `Profile ${fnMatch[1]}`;
@@ -1496,9 +1547,14 @@ export interface ChromeProfileOption {
  * - "Profile 2" -> "Profile 2"
  */
 export function normalizeChromeProfileInput(rawInput: string): string {
-  const trimmed = (rawInput || '').trim();
+  const trimmed = (rawInput || '')
+    .replace(/\\ /g, ' ')
+    .replace(/\\+$/g, '')
+    .trim();
   if (!trimmed) return '';
   if (/^(default|padr[aã]o)$/i.test(trimmed)) return 'Default';
+  // Reject phantom bare "Profile" / "Perfil" placeholders with no profile number
+  if (/^(?:profile|perfil)[_\s-]*$/i.test(trimmed)) return '';
   const numOnly = trimmed.match(/^(?:(?:profile|perfil)[_\s-]*)?(\d+)$/i);
   if (numOnly) {
     return `Profile ${numOnly[1]}`;
@@ -1953,10 +2009,7 @@ export function sanitizeLauncherMetadataForProfile(
   const rewriteExecForProfile = (rawExec?: string, fallbackUrl?: string): string | undefined => {
     if (!rawExec || !normalizedTarget) return undefined;
     let updated = /--profile-directory=/i.test(rawExec)
-      ? rawExec.replace(
-          /--profile-directory=(?:"[^"]*"|'[^']*'|[^\s"']+)/i,
-          `--profile-directory="${normalizedTarget}"`
-        )
+      ? replaceProfileDirectoryFlag(rawExec, normalizedTarget)
       : rawExec;
     if (/--app-id=(?:"[^"]*"|'[^']*'|[^\s"']+)/i.test(updated)) {
       const cleanUrl = (fallbackUrl || '').trim();
@@ -2079,10 +2132,7 @@ export function resolveConsolidatedScannedProfile(
   let nextExecLine: string | undefined = scanned.execLine;
   if (profileOverridden) {
     if (finalProfileDirectory && scanned.execLine && /--profile-directory=/i.test(scanned.execLine)) {
-      let rewritten = scanned.execLine.replace(
-        /--profile-directory=(?:"[^"]*"|'[^']*'|[^\s"']+)/i,
-        `--profile-directory="${finalProfileDirectory}"`
-      );
+      let rewritten = replaceProfileDirectoryFlag(scanned.execLine, finalProfileDirectory);
       if (/--app-id=(?:"[^"]*"|'[^']*'|[^\s"']+)/i.test(rewritten)) {
         const cleanUrl = (scanned.url || '').trim();
         rewritten = /^https?:\/\//i.test(cleanUrl)

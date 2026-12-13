@@ -98,6 +98,8 @@ interface ServerPWAState {
   url?: string;
   rawFileName?: string;
   appId?: string;
+  execLine?: string;
+  desktopPath?: string;
   profileDirectory?: string;
   rating?: number;
   pinned?: boolean;
@@ -137,6 +139,50 @@ interface ServerDb {
 
 let inMemoryDb: ServerDb | null = null;
 
+function resolveServerPwaProfileDirectory(candidate: {
+  profileDirectory?: string | null;
+  execLine?: string | null;
+  rawFileName?: string | null;
+  desktopPath?: string | null;
+  icon?: string | null;
+}): string | undefined {
+  const explicit =
+    typeof candidate.profileDirectory === 'string' && candidate.profileDirectory.trim()
+      ? normalizeChromeProfileInput(candidate.profileDirectory)
+      : '';
+  if (explicit) return explicit;
+
+  const fromLauncher = extractChromeProfileDirectory({
+    execLine: candidate.execLine || undefined,
+    rawFileName: candidate.rawFileName || undefined,
+    desktopPath: candidate.desktopPath || undefined,
+  });
+  if (fromLauncher) return fromLauncher;
+
+  if (typeof candidate.icon === 'string' && candidate.icon.trim()) {
+    const iconMatch = candidate.icon.match(/chrome-[a-z0-9]+-(Default|Profile[_\s-]?\d+)/i);
+    if (iconMatch) {
+      const recovered = normalizeChromeProfileInput(iconMatch[1]);
+      if (recovered) return recovered;
+    }
+  }
+
+  return undefined;
+}
+
+function sanitizeStoredServerPwa(p: ServerPWAState): ServerPWAState {
+  if (!p || typeof p !== 'object') return p;
+  const resolvedProfile = resolveServerPwaProfileDirectory(p);
+  if (resolvedProfile === p.profileDirectory) return p;
+  const next: ServerPWAState = { ...p };
+  if (resolvedProfile) {
+    next.profileDirectory = resolvedProfile;
+  } else {
+    delete next.profileDirectory;
+  }
+  return next;
+}
+
 function loadServerDb(): ServerDb {
   try {
     const targetDir = path.dirname(STATE_FILE);
@@ -150,8 +196,41 @@ function loadServerDb(): ServerDb {
         const cleanPwas: Record<string, ServerPWAState> = {};
         for (const [k, p] of Object.entries(rawPwas)) {
           if (!isAndroidOrRedroidApp(p as any)) {
-            cleanPwas[k] = p as ServerPWAState;
+            cleanPwas[k] = sanitizeStoredServerPwa(p as ServerPWAState);
           }
+        }
+        const rawSessions =
+          data.workSessions && typeof data.workSessions === 'object' ? data.workSessions : {};
+        const cleanSessions: Record<string, WorkSession> = {};
+        for (const [sid, ws] of Object.entries(rawSessions)) {
+          const sess = ws as WorkSession;
+          if (!sess || typeof sess !== 'object') continue;
+          const normSessProf = sess.profileDirectory
+            ? normalizeChromeProfileInput(sess.profileDirectory)
+            : '';
+          const rawItems = Array.isArray(sess.items) ? sess.items : [];
+          const fallbackItemProf = rawItems
+            .map((it) => {
+              const p = it?.profileDirectory ? normalizeChromeProfileInput(it.profileDirectory) : '';
+              return p || cleanPwas[it?.pwaId]?.profileDirectory || '';
+            })
+            .find(Boolean);
+          const resolvedSessProf = normSessProf || fallbackItemProf || 'Default';
+          const sanitizedItems = rawItems.map((it) => {
+            const normItemProf = it?.profileDirectory
+              ? normalizeChromeProfileInput(it.profileDirectory)
+              : '';
+            const storedProf = cleanPwas[it?.pwaId]?.profileDirectory || '';
+            return {
+              ...it,
+              profileDirectory: normItemProf || storedProf || resolvedSessProf,
+            };
+          });
+          cleanSessions[sid] = {
+            ...sess,
+            profileDirectory: resolvedSessProf,
+            items: sanitizedItems,
+          };
         }
         return {
           version: data.version || 1,
@@ -160,8 +239,7 @@ function loadServerDb(): ServerDb {
           groups: Array.isArray(data.groups) ? data.groups : [],
           groupColors: data.groupColors && typeof data.groupColors === 'object' ? data.groupColors : {},
           deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : [],
-          workSessions:
-            data.workSessions && typeof data.workSessions === 'object' ? data.workSessions : {},
+          workSessions: cleanSessions,
           extensionConfig: data.extensionConfig
             ? migrateExtensionConfig(data.extensionConfig)
             : createDefaultExtensionConfig(),
@@ -1193,7 +1271,14 @@ function mergeScannedWithStored(pwa: PWAItem, stored: ServerPWAState): PWAItem {
     rawFileName: pwa.rawFileName,
     desktopPath: pwa.desktopPath,
   });
-  const mergedProfile = stored.profileDirectory !== undefined ? stored.profileDirectory : pwa.profileDirectory;
+  const storedProfileNorm =
+    typeof stored.profileDirectory === 'string' && stored.profileDirectory.trim()
+      ? normalizeChromeProfileInput(stored.profileDirectory)
+      : '';
+  const scannedProfileNorm = pwa.profileDirectory
+    ? normalizeChromeProfileInput(pwa.profileDirectory) || pwa.profileDirectory
+    : nativeDesktopProfile;
+  const mergedProfile = storedProfileNorm || scannedProfileNorm;
   const mergedItem: PWAItem = {
     ...pwa,
     name: stored.name || pwa.name,
@@ -1216,10 +1301,9 @@ function mergeScannedWithStored(pwa: PWAItem, stored: ServerPWAState): PWAItem {
     accessHistory: Array.isArray(stored.accessHistory) ? stored.accessHistory : pwa.accessHistory,
     accessCount: typeof stored.accessCount === 'number' ? stored.accessCount : pwa.accessCount,
   };
-  const storedProfile = stored.profileDirectory;
   const profileOverridden =
-    storedProfile && nativeDesktopProfile
-      ? normalizeChromeProfileInput(storedProfile).toLowerCase() !==
+    storedProfileNorm && nativeDesktopProfile
+      ? storedProfileNorm.toLowerCase() !==
         normalizeChromeProfileInput(nativeDesktopProfile).toLowerCase()
       : false;
   return profileOverridden
@@ -1241,6 +1325,7 @@ function buildUnifiedHubSnapshot(db: ServerDb, forceRefreshScan = false) {
   for (const [id, stored] of Object.entries(db.pwas || {})) {
     if (db.deletedIds.includes(id) || !stored || isAndroidOrRedroidApp(stored as any)) continue;
     if (!activeMap.has(id)) {
+      const resolvedProfile = resolveServerPwaProfileDirectory(stored) || 'Default';
       activeMap.set(id, {
         id: stored.id || id,
         name: stored.name || 'PWA',
@@ -1249,7 +1334,11 @@ function buildUnifiedHubSnapshot(db: ServerDb, forceRefreshScan = false) {
         folderId: stored.folderId ?? null,
         icon: stored.icon || `/api/icon?name=${encodeURIComponent(stored.name || 'PWA')}`,
         url: stored.url || '',
-        profileDirectory: stored.profileDirectory !== undefined ? stored.profileDirectory : 'Default',
+        rawFileName: stored.rawFileName,
+        appId: stored.appId,
+        execLine: stored.execLine,
+        desktopPath: stored.desktopPath,
+        profileDirectory: resolvedProfile,
         aliases: stored.aliases,
         flags: stored.flags,
         clonedFromId: stored.clonedFromId,
@@ -1276,7 +1365,8 @@ function buildUnifiedHubSnapshot(db: ServerDb, forceRefreshScan = false) {
   const chromeProfilesRaw = getDiscoveredChromeProfiles();
   chromeProfilesRaw.forEach((p) => profileSet.add(p.directory));
   activeItems.forEach((p) => {
-    if (p.profileDirectory) profileSet.add(p.profileDirectory);
+    const normalized = p.profileDirectory ? normalizeChromeProfileInput(p.profileDirectory) : '';
+    if (normalized) profileSet.add(normalized);
   });
   if (profileSet.size === 0) profileSet.add('Default');
 
@@ -1304,7 +1394,10 @@ function ensureServerPwa(
   cachedSnapshot?: ReturnType<typeof buildUnifiedHubSnapshot>
 ): ServerPWAState | null {
   if (!id) return null;
-  if (db.pwas[id]) return db.pwas[id];
+  if (db.pwas[id]) {
+    db.pwas[id] = sanitizeStoredServerPwa(db.pwas[id]);
+    return db.pwas[id];
+  }
   const snapshot = cachedSnapshot || buildUnifiedHubSnapshot(db);
   const found = snapshot.pwas.find((p) => p.id === id);
   if (!found) return null;
@@ -1318,7 +1411,9 @@ function ensureServerPwa(
     icon: found.icon,
     rawFileName: found.rawFileName,
     appId: found.appId,
-    profileDirectory: found.profileDirectory,
+    execLine: found.execLine,
+    desktopPath: found.desktopPath,
+    profileDirectory: resolveServerPwaProfileDirectory(found),
     aliases: found.aliases,
     flags: found.flags,
     clonedFromId: found.clonedFromId,
@@ -1429,7 +1524,9 @@ app.post('/api/pwas', (req, res) => {
       group: body.group || body.category || 'Geral',
       folderId: body.folderId ?? null,
       icon: body.icon || `/api/icon?domain=${encodeURIComponent(new URL(url).hostname)}&name=${encodeURIComponent(name)}`,
-      profileDirectory: body.profileDirectory || 'Default',
+      profileDirectory:
+        (typeof body.profileDirectory === 'string' && normalizeChromeProfileInput(body.profileDirectory)) ||
+        'Default',
       notes: body.notes || '',
       rating: typeof body.rating === 'number' ? body.rating : 0,
       pinned: Boolean(body.pinned || (body.rating && body.rating > 0)),
@@ -1700,7 +1797,10 @@ app.post('/api/pwas/batch-update', (req, res) => {
           item.folderId = patch.folderId ? String(patch.folderId) : null;
         }
         if (patch.profileDirectory !== undefined) {
-          item.profileDirectory = patch.profileDirectory ? String(patch.profileDirectory) : undefined;
+          const normalizedProf = patch.profileDirectory
+            ? normalizeChromeProfileInput(String(patch.profileDirectory))
+            : '';
+          item.profileDirectory = normalizedProf || undefined;
         }
         if (typeof patch.rating === 'number') {
           item.rating = Math.max(0, Math.min(5, Math.round(patch.rating)));
@@ -1831,12 +1931,14 @@ app.post('/api/pwas/clone', (req, res) => {
       return res.status(404).json({ success: false, error: 'PWA de origem não encontrada' });
     }
     const clonedId = `pwa_clone_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const normalizedCloneProfile =
+      (profileDirectory ? normalizeChromeProfileInput(String(profileDirectory)) : '') || 'Default';
     const clonedPwa: ServerPWAState = {
       ...source,
       id: clonedId,
       clonedFromId: sourceId,
-      name: name || `${source.name} (${profileDirectory || 'Perfil'})`,
-      profileDirectory: profileDirectory || 'Default',
+      name: name || `${source.name} (${normalizedCloneProfile})`,
+      profileDirectory: normalizedCloneProfile,
       lastAccessedDate: null,
       accessLogs: [],
       accessHistory: [],
@@ -1875,7 +1977,14 @@ app.post('/api/pwas/import', (req, res) => {
           group: p.group || p.category || 'Geral',
           folderId: p.folderId ?? null,
           icon: p.icon || `/api/icon?domain=${encodeURIComponent(new URL(p.url).hostname)}&name=${encodeURIComponent(p.name)}`,
-          profileDirectory: p.profileDirectory || 'Default',
+          profileDirectory:
+            resolveServerPwaProfileDirectory({
+              profileDirectory: p.profileDirectory ? String(p.profileDirectory) : undefined,
+              execLine: p.execLine,
+              rawFileName: p.rawFileName,
+              desktopPath: p.desktopPath,
+              icon: p.icon,
+            }) || 'Default',
           notes: p.notes || '',
           rating: typeof p.rating === 'number' ? p.rating : 0,
           pinned: Boolean(p.pinned || (p.rating && p.rating > 0)),
@@ -1919,6 +2028,24 @@ app.post('/api/pwas/:id/launch', async (req, res) => {
     if (!item) {
       return res.status(404).json({ success: false, error: 'PWA não encontrada' });
     }
+
+    const { desktopPathExists, desktopExecLine } = resolveCachedDesktopExec(item.desktopPath, item.rawFileName);
+    const requestedProfile = resolveServerPwaProfileDirectory({
+      profileDirectory: item.profileDirectory,
+      execLine: desktopExecLine || item.execLine,
+      rawFileName: item.rawFileName,
+      desktopPath: item.desktopPath,
+      icon: item.icon,
+    });
+    const effectiveProfileDirectory =
+      process.platform === 'linux'
+        ? resolveInstalledChromeProfileDirectory(requestedProfile)
+        : requestedProfile;
+    const effectiveUrl = normalizeLaunchUrl(item.url || '') || item.url;
+    if (effectiveProfileDirectory && effectiveProfileDirectory !== item.profileDirectory) {
+      item.profileDirectory = effectiveProfileDirectory;
+    }
+
     const now = new Date();
     const localIso = formatDateToLocalLogIso(now);
     item.lastAccessedDate = localIso;
@@ -1928,8 +2055,8 @@ app.post('/api/pwas/:id/launch', async (req, res) => {
       {
         timestamp: localIso,
         source: 'hub' as const,
-        profileDirectory: item.profileDirectory,
-        visitedUrl: item.url,
+        profileDirectory: effectiveProfileDirectory || item.profileDirectory,
+        visitedUrl: effectiveUrl || item.url,
       },
       ...(item.accessHistory || []).filter((h) => h && h.timestamp !== localIso),
     ].slice(0, 80);
@@ -1938,12 +2065,38 @@ app.post('/api/pwas/:id/launch', async (req, res) => {
     let launchedNative = false;
     if (process.platform === 'linux' && getLinuxLaunchCapability().canLaunchNative) {
       const desktopEnv = buildDesktopEnv();
-      const { hasGtkLaunch, hasGio, installedChromePaths, hasChrome } = getLinuxLaunchCapability();
+      const { hasGtkLaunch, hasGio, hasPython3, installedChromePaths, hasChrome } = getLinuxLaunchCapability();
+      const isWaylandClone = shouldUseWaylandCloneBridge(
+        { clonedFromId: item.clonedFromId, appId: item.appId, url: effectiveUrl },
+        desktopEnv
+      );
+      const canUsePythonX11 =
+        !isWaylandClone &&
+        hasPython3 &&
+        Date.now() >= x11UnavailableUntil &&
+        fs.existsSync(X11_SCRIPT_PATH);
+      const useBridge =
+        isWaylandClone ||
+        (!canUsePythonX11 && !desktopEnv.DISPLAY && Boolean(desktopEnv.WAYLAND_DISPLAY));
+      const localPort = req.socket?.localPort || PORT;
+      const bridgeOrigin = useBridge ? `http://127.0.0.1:${localPort}` : undefined;
+
+      const effectiveAppId =
+        item.appId &&
+        (!effectiveUrl || isChromeAppIdVerifiedForProfile(item.appId, effectiveProfileDirectory))
+          ? item.appId
+          : undefined;
+
       const cmds = buildLinuxLaunchCandidates({
+        desktopExecLine,
+        execLine: item.execLine,
+        desktopPath: item.desktopPath,
+        desktopPathExists,
         rawFileName: item.rawFileName,
-        appId: item.appId,
-        profileDirectory: item.profileDirectory,
-        url: normalizeLaunchUrl(item.url || '') || item.url,
+        appId: effectiveAppId,
+        profileDirectory: effectiveProfileDirectory,
+        url: effectiveUrl,
+        bridgeOrigin,
         windowTitle: item.name,
         chromeBinaries: installedChromePaths.slice(0, 2),
         hasGtkLaunch,
@@ -1953,13 +2106,13 @@ app.post('/api/pwas/:id/launch', async (req, res) => {
         height: PWA_WINDOW_HEIGHT,
       });
       if (cmds.length > 0) {
-        launchedNative = await spawnLaunchCandidatesDirect(cmds.slice(0, 3), desktopEnv);
+        launchedNative = await spawnLaunchCandidatesDirect(cmds.slice(0, 5), desktopEnv);
       }
     }
 
     scheduleServerDbSave(db);
     broadcastHubEvent('pwa_launched', { id, pwa: item });
-    return res.json({ success: true, launched: true, launchedNative, fallbackUrl: item.url, pwa: item });
+    return res.json({ success: true, launched: true, launchedNative, fallbackUrl: effectiveUrl || item.url, pwa: item });
   } catch (err) {
     return res.status(500).json({ success: false, error: (err as Error).message });
   }
@@ -2310,7 +2463,15 @@ app.post('/api/pwas/state', (req, res) => {
           url: item.url,
           rawFileName: item.rawFileName,
           appId: item.appId,
-          profileDirectory: item.profileDirectory,
+          execLine: item.execLine,
+          desktopPath: item.desktopPath,
+          profileDirectory: resolveServerPwaProfileDirectory({
+            profileDirectory: item.profileDirectory,
+            execLine: item.execLine,
+            rawFileName: item.rawFileName,
+            desktopPath: item.desktopPath,
+            icon: item.icon,
+          }),
           aliases: Array.isArray(item.aliases) ? item.aliases : undefined,
           flags:
             item.flags && typeof item.flags === 'object'
@@ -3031,6 +3192,17 @@ app.post('/api/launch-pwa', async (req, res) => {
             .toLowerCase()
             .replace(/[^a-z0-9]/g, '_')}`);
 
+    const normalizedReqProfile = resolveServerPwaProfileDirectory({
+      profileDirectory: typeof profileDirectory === 'string' ? profileDirectory : undefined,
+      execLine,
+      rawFileName,
+      desktopPath,
+      icon: matched?.icon,
+    });
+    const resolvedStoredProfile =
+      normalizedReqProfile ||
+      (matched ? resolveServerPwaProfileDirectory(matched) : undefined);
+
     const prevLogs = Array.isArray(matched?.accessLogs) ? matched.accessLogs : [];
     const nextLogs = [localTimeStr, ...prevLogs.filter((l) => l !== localTimeStr)].slice(0, 60);
     const prevHistory = Array.isArray(matched?.accessHistory) ? matched.accessHistory : [];
@@ -3038,7 +3210,7 @@ app.post('/api/launch-pwa', async (req, res) => {
       {
         timestamp: localTimeStr,
         source: 'hub' as const,
-        profileDirectory: profileDirectory || matched?.profileDirectory,
+        profileDirectory: resolvedStoredProfile,
         visitedUrl: effectiveUrl || url || matched?.url,
       },
       ...prevHistory.filter((h) => h && h.timestamp !== localTimeStr),
@@ -3051,7 +3223,9 @@ app.post('/api/launch-pwa', async (req, res) => {
       url: effectiveUrl || url || (matched ? matched.url : ''),
       appId: appId || (matched ? matched.appId : undefined),
       rawFileName: rawFileName || (matched ? matched.rawFileName : undefined),
-      profileDirectory: profileDirectory || (matched ? matched.profileDirectory : undefined),
+      execLine: execLine || (matched ? matched.execLine : undefined),
+      desktopPath: desktopPath || (matched ? matched.desktopPath : undefined),
+      profileDirectory: resolvedStoredProfile,
       lastAccessedDate: localTimeStr,
       accessLogs: nextLogs,
       accessHistory: nextHistory,
@@ -3112,13 +3286,12 @@ app.post('/api/launch-pwa', async (req, res) => {
     const localPort = req.socket?.localPort || PORT;
     const bridgeOrigin = useBridge ? `http://127.0.0.1:${localPort}` : undefined;
 
-    const requestedProfile =
-      profileDirectory ||
-      extractChromeProfileDirectory({
-        execLine: desktopExecLine || execLine,
-        rawFileName,
-        desktopPath,
-      });
+    const requestedProfile = resolveServerPwaProfileDirectory({
+      profileDirectory: typeof profileDirectory === 'string' ? profileDirectory : undefined,
+      execLine: desktopExecLine || execLine,
+      rawFileName,
+      desktopPath,
+    });
     const effectiveProfileDirectory = resolveInstalledChromeProfileDirectory(requestedProfile);
 
     const effectiveAppId =
@@ -3356,7 +3529,7 @@ function getDiscoveredChromeProfiles(forceRefresh = false): { directory: string;
  * so `--profile-directory` never forces Chrome to create a brand new empty profile.
  */
 function resolveInstalledChromeProfileDirectory(requestedProfile?: string | null): string | undefined {
-  const clean = (requestedProfile || '').trim();
+  const clean = requestedProfile ? normalizeChromeProfileInput(requestedProfile) : '';
   const installed = getDiscoveredChromeProfiles();
   if (installed.length === 0) {
     return clean || undefined;
@@ -3913,7 +4086,10 @@ app.get('/api/work-sessions/:id', (req, res) => {
     const profileSet = new Set<string>();
     const rawProfiles = getDiscoveredChromeProfiles();
     rawProfiles.forEach((p) => profileSet.add(p.directory));
-    if (session.profileDirectory) profileSet.add(session.profileDirectory);
+    if (session.profileDirectory) {
+      const normSessProf = normalizeChromeProfileInput(session.profileDirectory);
+      if (normSessProf) profileSet.add(normSessProf);
+    }
 
     const syncedItems = session.items.map((entry) => {
       let stored = db.pwas?.[entry.pwaId];
@@ -3923,7 +4099,10 @@ app.get('/api/work-sessions/:id', (req, res) => {
         if (snapFound) {
           itemsMeta[entry.pwaId] = snapFound;
           if (snapFound.group || snapFound.category) groupSet.add(snapFound.group || snapFound.category);
-          if (snapFound.profileDirectory) profileSet.add(snapFound.profileDirectory);
+          const normSnapProf = snapFound.profileDirectory
+            ? normalizeChromeProfileInput(snapFound.profileDirectory)
+            : '';
+          if (normSnapProf) profileSet.add(normSnapProf);
           return {
             ...entry,
             name: snapFound.name || entry.name,
@@ -3934,6 +4113,13 @@ app.get('/api/work-sessions/:id', (req, res) => {
         return entry;
       }
 
+      const resolvedStoredProf = resolveServerPwaProfileDirectory({
+        profileDirectory: stored.profileDirectory ?? entry.profileDirectory,
+        execLine: stored.execLine,
+        rawFileName: stored.rawFileName,
+        desktopPath: stored.desktopPath,
+        icon: stored.icon,
+      });
       const itemObj: PWAItem = {
         id: stored.id || entry.pwaId,
         name: stored.name || entry.name,
@@ -3947,7 +4133,7 @@ app.get('/api/work-sessions/:id', (req, res) => {
         pinned: Boolean(stored.pinned || (stored.rating && stored.rating > 0)),
         temperature: stored.temperature ?? null,
         flags: stored.flags,
-        profileDirectory: stored.profileDirectory ?? entry.profileDirectory,
+        profileDirectory: resolvedStoredProf,
         lastAccessedDate: stored.lastAccessedDate ?? null,
         accessLogs: stored.accessLogs || [],
         accessHistory: stored.accessHistory || [],

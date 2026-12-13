@@ -1,5 +1,13 @@
 import type { ParsedDesktopApp } from './desktopParser.ts';
-import { getCleanDomain, normalizeSearchText, toCompactAlphaNumeric, isAndroidOrRedroidApp } from './pwaLogic.ts';
+import {
+  extractChromeProfileDirectory,
+  extractProfileDirectoryFromExecLine,
+  getCleanDomain,
+  isAndroidOrRedroidApp,
+  normalizeChromeProfileInput,
+  normalizeSearchText,
+  toCompactAlphaNumeric,
+} from './pwaLogic.ts';
 
 export interface DeduplicationStats {
   totalRawFound: number;
@@ -55,16 +63,25 @@ export function isItemProfile5(item: {
   rawFileName?: string;
 }): boolean {
   if (item.profileDirectory) {
-    const clean = item.profileDirectory.toLowerCase().replace(/[\s_-]/g, '');
-    if (clean === 'profile5') return true;
+    const normalized = normalizeChromeProfileInput(item.profileDirectory);
+    if (normalized.toLowerCase() === 'profile 5') return true;
   }
-  if (item.execLine && /--profile-directory=["']?Profile[ _]?5["']?/i.test(item.execLine)) {
+  const execProfile = extractProfileDirectoryFromExecLine(item.execLine);
+  if (execProfile && execProfile.toLowerCase() === 'profile 5') {
     return true;
   }
-  if (item.desktopPath && /Profile[ _]?5/i.test(item.desktopPath)) {
+  if (
+    item.execLine &&
+    /(?:^|\s)["']?--profile-directory=(?:"[^"]*"|'[^']*'|[^\s"']*)*Profile(?:\\ |[ _-])*5\b/i.test(
+      item.execLine
+    )
+  ) {
     return true;
   }
-  if (item.rawFileName && /Profile[ _]?5/i.test(item.rawFileName)) {
+  if (item.desktopPath && /Profile[ _-]?5\b/i.test(item.desktopPath)) {
+    return true;
+  }
+  if (item.rawFileName && /Profile[ _-]?5\b/i.test(item.rawFileName)) {
     return true;
   }
   return false;
@@ -372,10 +389,11 @@ export function deduplicateDesktopApps(rawApps: ParsedDesktopApp[]): Deduplicati
       }
     }
 
-    // Explicitly enforce profile if Profile 5 detected
+    // Explicitly enforce profile if Profile 5 detected and recover from corrupted bare "Profile"
+    const resolvedPrimaryProfile = extractChromeProfileDirectory(primary);
     const finalProfile = isItemProfile5(primary)
       ? 'Profile 5'
-      : primary.profileDirectory || 'Default';
+      : resolvedPrimaryProfile || 'Default';
 
     // Form stable unique ID for platform
     const platformSeed = (primary.appId || getCleanDomain(primary.url) || bestName)

@@ -587,3 +587,97 @@ test('Integration: Direct autostart URL, live queue reorder preserving active PW
   assert.ok(sseBuf.join('').includes('work_session_updated'));
 });
 
+test('Integration: corrupted "Profile"/"Profile\\" entries recover to real profiles, never leak phantom "profile" option, and launch cleanly', async () => {
+  const seedRes = await fetch(`${baseUrl}/api/pwas/state`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: [
+        {
+          id: 'p5_corrupt_fn',
+          name: 'P5 By Filename',
+          url: 'https://p5fn.example.com',
+          category: 'Jogos',
+          group: 'Jogos',
+          notes: '',
+          profileDirectory: 'Profile',
+          rawFileName: 'chrome-abc123-Profile_5.desktop',
+          lastAccessedDate: null,
+          accessCount: 0,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'p5_corrupt_exec',
+          name: 'P5 By Escaped Exec',
+          url: 'https://p5exec.example.com',
+          category: 'Jogos',
+          group: 'Jogos',
+          notes: '',
+          profileDirectory: 'Profile\\',
+          execLine: '/opt/google/chrome/google-chrome --profile-directory=Profile\\ 5 --app=https://p5exec.example.com',
+          lastAccessedDate: null,
+          accessCount: 0,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'p5_corrupt_icon',
+          name: 'P5 By Icon',
+          url: 'https://p5icon.example.com',
+          category: 'Jogos',
+          group: 'Jogos',
+          notes: '',
+          profileDirectory: 'Profile',
+          icon: '/api/icon?name=chrome-zzzzzzzzzzzzzzzz-Profile_5&url=https%3A%2F%2Fp5icon.example.com',
+          lastAccessedDate: null,
+          accessCount: 0,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    }),
+  });
+  assert.equal(seedRes.status, 200);
+
+  const createPhantomRes = await fetch(`${baseUrl}/api/pwas`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: 'p_created_phantom',
+      name: 'Manual With Phantom Profile',
+      url: 'https://manualphantom.example.com',
+      profileDirectory: 'Profile',
+    }),
+  });
+  assert.equal(createPhantomRes.status, 200);
+  const createPhantomData = await createPhantomRes.json();
+  assert.equal(createPhantomData.pwa.profileDirectory, 'Default');
+
+  const getRes = await fetch(`${baseUrl}/api/pwas`);
+  assert.equal(getRes.status, 200);
+  const getData = await getRes.json();
+
+  assert.equal(
+    getData.chromeProfiles.some((p: { directory: string }) => /^profile\\?$/i.test(p.directory)),
+    false,
+    'chromeProfiles must never contain phantom "Profile" entry'
+  );
+
+  const fnItem = getData.pwas.find((p: { id: string }) => p.id === 'p5_corrupt_fn');
+  const execItem = getData.pwas.find((p: { id: string }) => p.id === 'p5_corrupt_exec');
+  const iconItem = getData.pwas.find((p: { id: string }) => p.id === 'p5_corrupt_icon');
+  assert.equal(fnItem?.profileDirectory, 'Profile 5');
+  assert.equal(execItem?.profileDirectory, 'Profile 5');
+  assert.equal(iconItem?.profileDirectory, 'Profile 5');
+
+  const launchRes = await fetch(`${baseUrl}/api/pwas/p5_corrupt_exec/launch`, {
+    method: 'POST',
+  });
+  assert.equal(launchRes.status, 200);
+  const launchData = await launchRes.json();
+  assert.equal(launchData.success, true);
+  assert.equal(launchData.launched, true);
+  assert.equal(launchData.pwa.accessCount, 1);
+  assert.notEqual(launchData.pwa.profileDirectory, 'Profile');
+  assert.notEqual(launchData.pwa.profileDirectory, 'Profile\\');
+});
+
+

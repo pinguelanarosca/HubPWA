@@ -19,6 +19,8 @@ import {
   shouldUseWaylandCloneBridge,
   DEFAULT_HUB_PORT,
   resolveServerPort,
+  extractProfileDirectoryArg,
+  sanitizeChromeExecForProfileAndApp,
 } from './launchConfig';
 
 test('default PWA launch dimensions match 539x993 reference size', () => {
@@ -271,3 +273,56 @@ test('resolveServerPort defaults to 3030 while honoring --port CLI flag and PORT
   assert.equal(resolveServerPort(['node', 'server.ts', '--port', '3000'], {}), 3000);
   assert.equal(resolveServerPort(['node', 'server.ts', '--port=3000'], { PORT: '3030' }), 3000);
 });
+
+test('extractProfileDirectoryArg, sanitizeChromeExecForProfileAndApp, and buildLinuxLaunchCandidates handle escaped Profile\\ 5 and strip phantom "Profile"', () => {
+  assert.equal(
+    extractProfileDirectoryArg('/opt/google/chrome/google-chrome --profile-directory=Profile\\ 5 --app-id=abc'),
+    'Profile 5'
+  );
+  assert.equal(
+    extractProfileDirectoryArg('/opt/google/chrome/google-chrome "--profile-directory=Profile 5" --app=https://a.com'),
+    'Profile 5'
+  );
+  assert.equal(
+    extractProfileDirectoryArg('/opt/google/chrome/google-chrome --profile-directory=Profile 5 --app=https://a.com'),
+    'Profile 5'
+  );
+  assert.equal(
+    extractProfileDirectoryArg('/opt/google/chrome/google-chrome --profile-directory=Profile --app=https://a.com'),
+    null
+  );
+
+  const rewrittenEscaped = sanitizeChromeExecForProfileAndApp(
+    '/opt/google/chrome/google-chrome --profile-directory=Profile\\ 5 --app-id=abc',
+    'Profile 2',
+    'https://site.com',
+    true
+  );
+  assert.equal(
+    rewrittenEscaped,
+    '/opt/google/chrome/google-chrome --profile-directory="Profile 2" --app="https://site.com"'
+  );
+
+  const repairedTruncated = sanitizeChromeExecForProfileAndApp(
+    '/opt/google/chrome/google-chrome "--profile-directory=Profile 5" --app=https://site.com',
+    'Profile 5',
+    'https://site.com',
+    true
+  );
+  assert.equal(
+    repairedTruncated,
+    '/opt/google/chrome/google-chrome --profile-directory="Profile 5" --app=https://site.com'
+  );
+
+  const candidates = buildLinuxLaunchCandidates({
+    profileDirectory: 'Profile\\',
+    url: 'https://site.com',
+    chromeBinaries: ['google-chrome'],
+    hasGtkLaunch: false,
+    hasGio: false,
+    hasChrome: true,
+  });
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].includes('--profile-directory='), false);
+});
+

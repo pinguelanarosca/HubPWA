@@ -108,3 +108,45 @@ Categories=Network;
   assert.equal(parsed.profileDirectory, 'Profile 5');
   assert.equal(parsed.icon, '/api/icon?domain=aa222.bet&name=AA222.BET');
 });
+
+test('parseDesktopFile never truncates Profile 5 to phantom "Profile" across escaped, unquoted, or whole-quoted Exec flags', () => {
+  const escaped = parseDesktopFile(
+    `[Desktop Entry]
+Name=Escaped P5
+Exec=/opt/google/chrome/google-chrome --profile-directory=Profile\\ 5 --app-id=aaaabbbbccccdddd
+Icon=chrome-aaaabbbbccccdddd-Profile_5`,
+    'chrome-aaaabbbbccccdddd-Profile_5.desktop'
+  );
+  assert.ok(escaped);
+  assert.equal(escaped.profileDirectory, 'Profile 5');
+
+  const unquoted = parseDesktopFile(
+    `[Desktop Entry]
+Name=Unquoted P5
+Exec=/opt/google/chrome/google-chrome --profile-directory=Profile 5 --app=https://p5unquoted.test
+Icon=web-browser`,
+    'custom-unquoted.desktop'
+  );
+  assert.ok(unquoted);
+  assert.equal(unquoted.profileDirectory, 'Profile 5');
+
+  const wholeQuoted = parseDesktopFile(
+    `[Desktop Entry]
+Name=Whole Quoted P5
+Exec=/opt/google/chrome/google-chrome "--profile-directory=Profile 5" --app=https://p5whole.test`,
+    'custom-whole.desktop'
+  );
+  assert.ok(wholeQuoted);
+  assert.equal(wholeQuoted.profileDirectory, 'Profile 5');
+
+  const truncatedWithIconFallback = parseDesktopFile(
+    `[Desktop Entry]
+Name=Icon Fallback P5
+Exec=/opt/google/chrome/google-chrome --profile-directory=Profile --app=https://p5icon.test
+Icon=chrome-zzzzzzzzzzzzzzzz-Profile_5`,
+    'custom-launcher.desktop'
+  );
+  assert.ok(truncatedWithIconFallback);
+  assert.equal(truncatedWithIconFallback.profileDirectory, 'Profile 5');
+});
+

@@ -1,3 +1,9 @@
+import {
+  extractProfileDirectoryFromExecLine,
+  normalizeChromeProfileInput,
+  replaceProfileDirectoryFlag,
+} from './pwaLogic.ts';
+
 export const PWA_WINDOW_WIDTH = 539;
 export const PWA_WINDOW_HEIGHT = 993;
 export const DEFAULT_HUB_PORT = 3030;
@@ -171,11 +177,7 @@ export function isChromeExecCommand(execLine: string): boolean {
 }
 
 export function extractProfileDirectoryArg(execLine?: string | null): string | null {
-  if (!execLine || typeof execLine !== 'string') return null;
-  const match = execLine.match(/--profile-directory=(?:"([^"]+)"|'([^']+)'|([^\s"']+))/i);
-  if (!match) return null;
-  const raw = (match[1] || match[2] || match[3] || '').replace(/\\ /g, ' ').trim();
-  return raw || null;
+  return extractProfileDirectoryFromExecLine(execLine) ?? null;
 }
 
 export function sanitizeChromeExecForProfileAndApp(
@@ -190,22 +192,26 @@ export function sanitizeChromeExecForProfileAndApp(
     return trimmed;
   }
 
-  const normalizedTarget = (targetProfile || '').trim();
+  const normalizedTarget = targetProfile ? normalizeChromeProfileInput(targetProfile) : '';
   const execProfile = extractProfileDirectoryArg(trimmed);
+  const hasRawProfileFlag = /(?:^|\s)["']?--profile-directory=/i.test(trimmed);
   const profileMismatch = Boolean(
     normalizedTarget &&
-    execProfile &&
-    normalizedTarget.toLowerCase() !== execProfile.toLowerCase()
+    ((execProfile && normalizedTarget.toLowerCase() !== execProfile.toLowerCase()) ||
+      (!execProfile && hasRawProfileFlag))
   );
 
   let updated = trimmed;
 
-  if (profileMismatch && normalizedTarget) {
-    updated = updated.replace(
-      /--profile-directory=(?:"[^"]*"|'[^']*'|[^\s"']+)/i,
-      `--profile-directory="${normalizedTarget}"`
-    );
-  } else if (normalizedTarget && !execProfile) {
+  if (
+    hasRawProfileFlag &&
+    normalizedTarget &&
+    (profileMismatch ||
+      /--profile-directory=(?:["'][^"']*["']|[^\s"']*\\|(?:profile|perfil)\s+\d+)/i.test(updated) ||
+      /"--profile-directory=/i.test(updated))
+  ) {
+    updated = replaceProfileDirectoryFlag(updated, normalizedTarget);
+  } else if (normalizedTarget && !hasRawProfileFlag) {
     updated = `${updated} --profile-directory="${normalizedTarget}"`;
   }
 
@@ -295,7 +301,7 @@ export function buildLinuxLaunchCandidates(options: LinuxLaunchCandidateOptions)
     height = PWA_WINDOW_HEIGHT,
   } = options;
 
-  const cleanProfile = (profileDirectory || '').trim();
+  const cleanProfile = profileDirectory ? normalizeChromeProfileInput(profileDirectory) : '';
   const profileArg = cleanProfile ? `--profile-directory="${cleanProfile}"` : '';
   const sizeArg = `--window-size=${width},${height}`;
   const normalizedUrl = normalizeLaunchUrl(url) || (typeof url === 'string' ? url.trim() : '');

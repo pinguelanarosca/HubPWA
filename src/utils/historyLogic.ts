@@ -1,5 +1,11 @@
 import type { AccessHistoryEntry, PWAItem } from '../types/pwa.ts';
-import { formatAccessDateTime, getCleanDomain, getTodayString, normalizeChromeProfileInput } from './pwaLogic.ts';
+import {
+  extractProfileDirectoryFromExecLine,
+  formatAccessDateTime,
+  getCleanDomain,
+  getTodayString,
+  normalizeChromeProfileInput,
+} from './pwaLogic.ts';
 
 const CHROME_EPOCH_OFFSET_MS = 11644473600000;
 
@@ -123,16 +129,14 @@ export function resolveHistoryProfileDirectory(item: {
   desktopPath?: string;
 }): string {
   if (item.profileDirectory && item.profileDirectory.trim()) {
-    return normalizeChromeProfileInput(item.profileDirectory);
+    const normalized = normalizeChromeProfileInput(item.profileDirectory);
+    if (normalized) return normalized;
   }
-  if (item.execLine) {
-    const m = item.execLine.match(/--profile-directory=(?:["']([^"']+)["']|([^\s"']+))/i);
-    const val = (m?.[1] || m?.[2] || '').trim();
-    if (val) return normalizeChromeProfileInput(val);
-  }
+  const fromExec = extractProfileDirectoryFromExecLine(item.execLine);
+  if (fromExec) return fromExec;
   const candidates = [item.rawFileName, item.desktopPath].filter(Boolean) as string[];
   for (const cand of candidates) {
-    const m = cand.match(/Profile[_\s]?(\d+)|(Default)/i);
+    const m = cand.match(/Profile[_\s-]?(\d+)|(Default)/i);
     if (m?.[2]) return 'Default';
     if (m?.[1]) return `Profile ${m[1]}`;
   }

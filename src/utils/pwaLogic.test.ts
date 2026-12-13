@@ -1558,3 +1558,72 @@ test('batchSetChromeProfile assigns normalized profile or clears profile on targ
   const accepted = batchSetChromeProfile(items, new Set(['a1']), '5', chromeProfiles);
   assert.equal(accepted[0].profileDirectory, 'Profile 5');
 });
+
+test('normalizeChromeProfileInput, extractChromeProfileDirectory, and buildChromeProfileFilterOptions reject phantom "Profile" and preserve Profile 5', () => {
+  assert.equal(normalizeChromeProfileInput('Profile'), '');
+  assert.equal(normalizeChromeProfileInput('profile'), '');
+  assert.equal(normalizeChromeProfileInput('Profile\\'), '');
+  assert.equal(normalizeChromeProfileInput('Perfil'), '');
+  assert.equal(normalizeChromeProfileInput('Profile\\ 5'), 'Profile 5');
+
+  assert.equal(
+    extractChromeProfileDirectory({
+      profileDirectory: 'Profile\\',
+      execLine: '/opt/google/chrome/google-chrome --profile-directory=Profile\\ 5 --app-id=xyz',
+    }),
+    'Profile 5'
+  );
+  assert.equal(
+    extractChromeProfileDirectory({
+      profileDirectory: 'Profile',
+      execLine: '/opt/google/chrome/google-chrome "--profile-directory=Profile 5" --app=https://x.com',
+    }),
+    'Profile 5'
+  );
+  assert.equal(
+    extractChromeProfileDirectory({
+      profileDirectory: 'Profile',
+      rawFileName: 'chrome-xyz-Profile_5.desktop',
+    }),
+    'Profile 5'
+  );
+
+  const summary = buildChromeProfileFilterOptions(
+    [
+      {
+        id: 'corrupt_p5',
+        name: 'App P5',
+        url: 'https://p5.test',
+        category: 'Geral',
+        notes: '',
+        profileDirectory: 'Profile',
+        rawFileName: 'chrome-xyz-Profile_5.desktop',
+        lastAccessedDate: null,
+        accessCount: 0,
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: 'corrupt_orphan',
+        name: 'App Orphan',
+        url: 'https://orphan.test',
+        category: 'Geral',
+        notes: '',
+        profileDirectory: 'Profile\\',
+        lastAccessedDate: null,
+        accessCount: 0,
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+    [
+      { directory: 'Default', displayName: 'Principal' },
+      { directory: 'Profile 5', displayName: 'Trabalho' },
+    ]
+  );
+
+  assert.equal(summary.options.some((o) => o.key === 'profile'), false);
+  const p5 = summary.options.find((o) => o.key === 'profile 5');
+  assert.ok(p5);
+  assert.equal(p5.count, 1);
+  assert.equal(summary.unassignedCount, 1);
+});
+

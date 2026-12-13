@@ -1,5 +1,11 @@
 import type { PWAItem, ParsedDesktopApp } from '../types/pwa.ts';
-import { resolveFaviconAtInsertion, isAndroidOrRedroidApp, isChromeShortcutLocalCandidate } from './pwaLogic.ts';
+import {
+  extractProfileDirectoryFromExecLine,
+  isAndroidOrRedroidApp,
+  isChromeShortcutLocalCandidate,
+  normalizeChromeProfileInput,
+  resolveFaviconAtInsertion,
+} from './pwaLogic.ts';
 
 export type { ParsedDesktopApp };
 
@@ -168,17 +174,20 @@ export function parseDesktopFile(content: string, fileName: string = ''): Parsed
     if (appIdMatch) {
       appId = appIdMatch[1];
     }
-    const profileMatch = execLine.match(/--profile-directory=(?:["']([^"']+)["']|([^\s"']+))/i);
-    if (profileMatch) {
-      profileDirectory = (profileMatch[1] || profileMatch[2] || '').trim();
-    }
+    profileDirectory = extractProfileDirectoryFromExecLine(execLine);
   }
 
-  // Fallback: check filename for Profile directory hint (e.g. chrome-f33...-Profile_1.desktop)
-  if (!profileDirectory && fileName) {
-    const fnProfileMatch = fileName.match(/Profile[_\s]?(\d+|Default)/i);
-    if (fnProfileMatch) {
-      profileDirectory = fnProfileMatch[0].replace('_', ' ');
+  // Fallback: check filename and Chrome Icon key for Profile directory hint (e.g. chrome-f33...-Profile_5.desktop)
+  if (!profileDirectory) {
+    for (const hint of [fileName, icon]) {
+      if (!hint) continue;
+      const hintMatch = hint.match(/Profile[_\s-]?(\d+)|(Default)/i);
+      if (hintMatch) {
+        profileDirectory = hintMatch[2]
+          ? 'Default'
+          : normalizeChromeProfileInput(`Profile ${hintMatch[1]}`) || `Profile ${hintMatch[1]}`;
+        break;
+      }
     }
   }
 
